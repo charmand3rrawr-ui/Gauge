@@ -200,9 +200,14 @@ class NativeTrainer:
     # ---- training ------------------------------------------------------------------
     def train(self, docs: list[tuple[str, str]], mcfg: ModelConfig, tcfg: TrainConfig, resume: bool = False,
               progress: Optional[Callable[[dict[str, Any]], None]] = None, time_budget_s: Optional[float] = None,
-              should_stop: Optional[Callable[[], bool]] = None) -> dict[str, Any]:
+              should_stop: Optional[Callable[[], bool]] = None,
+              watch: Optional[Callable[[Any, Any, dict[str, Any]], None]] = None,
+              tick: Optional[Callable[[int, float], None]] = None) -> dict[str, Any]:
         """`should_stop` is asked after every step; when it says yes the model is saved and training returns,
-        so a pause never loses work and `resume=True` carries on from that step."""
+        so a pause never loses work and `resume=True` carries on from that step. `watch(model, tokenizer, rec)`
+        is called after each evaluation, with the model as it is at that moment (to show what it writes now);
+        it must not change the model, and a failure in it never stops training. `tick(step, loss)` is told every
+        step, with that step's loss."""
         rng = np.random.default_rng(tcfg.seed)
         if resume and self.exists():
             model, tok = self.load(device=tcfg.device)
@@ -280,6 +285,8 @@ class NativeTrainer:
             if team is not None:
                 team.sync()
             step += 1
+            if tick is not None:
+                tick(step, float(np.mean(losses[-max(1, tcfg.accum_steps):])))
             if step % tcfg.eval_every == 0 or step == total:
                 last_val = self.evaluate(model, val_data, rng, batches_n=4)
                 rec = {"step": step, "loss": round(float(np.mean(losses[-tcfg.eval_every:])), 4), "val_loss": round(last_val, 4),
@@ -287,6 +294,11 @@ class NativeTrainer:
                 log.info("native train %s", rec)
                 if progress:
                     progress(rec)
+                if watch is not None:
+                    try:
+                        watch(model, tok, rec)
+                    except Exception as e:  # showing progress must never cost the training
+                        log.warning("native train: the watcher failed: %s", e)
             if step % tcfg.checkpoint_every == 0 or step == total:
                 self._save(model, step, tokens_seen, last_val, losses[-1])
             if time_budget_s is not None and time.monotonic() - t0 > time_budget_s:

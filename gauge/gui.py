@@ -116,6 +116,9 @@ class StudioController:
         self._chat: dict[str, list[tuple[str, str]]] = {}   # the conversation with Gauge, per story
         self._sensed: Any = None                             # the devices found on this computer (looked for once)
         self._stop_novel = threading.Event()                 # set by stop_novel(); checked between chapters
+        from .native.watch import TrainingView
+
+        self._view = TrainingView()                          # what the training window shows
 
     def status(self) -> dict[str, Any]:
         from .llm import make_llm
@@ -725,21 +728,67 @@ class StudioController:
         left out."""
         from .ingest.finder import BookFinder
         from .learn.corpus import permitted_texts
+        from .native import NativeTrainer
+        from .native.watch import opening_line
 
-        found = BookFinder(self.cfg, self.db).run_if_due()     # only when switched on and a day has passed
-        if found and found["added"]:
-            log.info("the finder added %d novel(s) before training", len(found["added"]))
-        prose = permitted_texts(self.db, self.cfg.projects_dir)
-        if not prose:
-            return {"trained": False, "step": 0, "lessons": 0, "paused": False,
-                    "message": "There is nothing to train on yet. Add books or your own writing first."}
-        self._pause.clear()
-        self._training.update(running=True, step=0, loss=None)
+        view = self._view
+        view.begin(minutes, self.cfg.native.steps, int(NativeTrainer(self.cfg.native_dir).status().get("step", 0) or 0), "")
+        result: dict[str, Any] = {"trained": False, "message": "Training did not start."}
         try:
-            return self._train_session(prose, minutes, progress, teach)
-        finally:
-            self._training["running"] = False
+            view.phase("Looking for new books", "Only when the book finder is switched on and a day has passed.")
+            found = BookFinder(self.cfg, self.db).run_if_due()     # only when switched on and a day has passed
+            if found and found["added"]:
+                log.info("the finder added %d novel(s) before training", len(found["added"]))
+            prose = permitted_texts(self.db, self.cfg.projects_dir)
+            if not prose:
+                result = {"trained": False, "step": 0, "lessons": 0, "paused": False,
+                          "message": "There is nothing to train on yet. Add books or your own writing first."}
+                return result
+            with view._lock:
+                view.s["opening"] = opening_line([t for _, t in prose])
             self._pause.clear()
+            self._training.update(running=True, step=0, loss=None)
+            try:
+                result = self._train_session(prose, minutes, progress, teach)
+                return result
+            finally:
+                self._training["running"] = False
+                self._pause.clear()
+        finally:
+            view.finish(result)
+
+    def training_view(self) -> dict[str, Any]:
+        """What the training window shows: the phase, progress, step and loss, samples of its writing, the newest
+        lesson and what it has learned."""
+        from .native.watch import learned_lines
+
+        return self._view.snapshot(lambda: learned_lines(self.cfg))
+
+    def sample_now(self) -> dict[str, Any]:
+        """A sample of what GaugeLM writes. While it trains, the next one comes at its next check (within a minute
+        or so); otherwise it is written now from the saved model."""
+        from .native import NativeTrainer
+        from .native.watch import opening_line, sample
+
+        if self._training["running"]:
+            self._view.ask_for_sample()
+            return {"message": "Asked: a sample comes at its next check, usually within a minute."}
+        tr = NativeTrainer(self.cfg.native_dir)
+        if not tr.exists():
+            return {"message": "GaugeLM has not been trained yet, so it cannot write anything."}
+        view = self._view
+        opening = view.s["opening"]
+        if not opening:
+            from .learn.corpus import permitted_texts
+
+            opening = opening_line([t for _, t in permitted_texts(self.db, self.cfg.projects_dir)])
+        model, tok = tr.load(device=self.cfg.native.device)
+        text = sample(model, tok, opening)
+        step = int(tr.status().get("step", 0) or 0)
+        with view._lock:
+            view.s["opening"] = opening
+            view.s["samples"] = (view.s["samples"] + [{"step": step, "text": text, "at": time.time()}])[-20:]
+        return {"message": f"GaugeLM at step {step:,} wrote a sample.", "text": text}
 
     def _student(self) -> Any:
         """GaugeLM as it is now, for the tutor to set tasks to. None until it has been trained, or when
@@ -828,11 +877,14 @@ class StudioController:
             from .native import school
 
             try:
+                self._view.phase("Finding a teacher", "Looking for models that can teach GaugeLM.")
                 pool = school.teachers(self.cfg)
                 if pool:
                     want = 6 if minutes is None else max(4, min(60, round(float(minutes) / 3)))
+                    self._view.phase("Being taught", f"{pool[0].name} is getting ready to teach it.")
                     got = school.session(self.cfg, [t for _, t in prose], want, should_stop=self._pause.is_set, pool=pool,
-                                         student=self._student(), step=int(NativeTrainer(self.cfg.native_dir).status().get("step", 0) or 0))
+                                         student=self._student(), step=int(NativeTrainer(self.cfg.native_dir).status().get("step", 0) or 0),
+                                         progress=self._view.lesson)
                     lessons, taught = int(got["rows"]), str(got["message"])
             except Exception as e:  # a teacher that stumbles must not stop the training
                 log.warning("could not collect lessons from the teacher models: %s", e)
@@ -859,11 +911,24 @@ class StudioController:
         tcfg.devices = _devices.train_devices(self.cfg)      # several chosen devices share every step
         trainer = NativeTrainer(self.cfg.native_dir)
         resumed = trainer.exists()
+        view = self._view
+        if resumed and view.s["opening"]:
+            view.phase("Getting ready", "Loading GaugeLM and asking it to write a sample, to compare with later.")
+            try:  # what it writes before this session, to set beside what it writes as it learns
+                from .native.watch import sample as _sample
+
+                model, tok = trainer.load(device=n.device)
+                view.before(_sample(model, tok, view.s["opening"]))
+                del model
+            except Exception as e:
+                log.warning("could not write the 'before' sample: %s", e)
+        view.phase("Training", "Starting: the first numbers come after its first check.")
         started = time.monotonic()
         deadline = None if minutes is None else started + max(0.005, float(minutes)) * 60
 
         def note(rec: dict[str, Any]) -> None:
             self._training.update(step=rec.get("step", 0), loss=rec.get("loss"))
+            view.step(rec)
             if progress:
                 progress(rec)
 
@@ -876,7 +941,7 @@ class StudioController:
                 if left is not None and left <= 0:
                     break
                 res = trainer.train(docs, mcfg, tcfg, resume=trainer.exists(), progress=note, time_budget_s=left,
-                                    should_stop=self._pause.is_set)
+                                    should_stop=self._pause.is_set, watch=view.watcher, tick=view.tick)
                 self._training.update(step=int(res["step"]), loss=res.get("loss"))
                 if res.get("stopped") or deadline is None and self._pause.is_set():
                     break
@@ -1917,13 +1982,218 @@ def run_studio(cfg: GaugeConfig, db: Database) -> None:  # pragma: no cover - ne
             if after:
                 after()
 
+        will_start = not state["busy"]
         if starter is not None:
             starter(lambda: ctl.train_gaugelm(minutes, progress), msg, lambda: (show_engine(), after() if after else None))
         else:
             run_bg(lambda: ctl.train_gaugelm(minutes, progress), finished, msg)
+        if will_start or ctl.training()["running"]:
+            on_training_window()
 
     def on_pause_training() -> None:
         status_var.set(ctl.pause_training()["message"])
+
+    def draw_chart(canvas: Any, curve: list[list[float]], history: list[dict[str, Any]]) -> None:
+        """Loss against step: blue for the text it trains on (every step, smoothed), orange for text it has never
+        trained on (at each check). Drawn to whatever size the window gives the chart."""
+        canvas.delete("all")
+        try:
+            width, height = int(canvas.winfo_width()), int(canvas.winfo_height())
+        except (tk.TclError, TypeError, ValueError):
+            width, height = 0, 0
+        width, height = (width if width > 100 else 760), (height if height > 80 else 220)
+        k = max(5, len(curve) // 25)                 # a moving average, so the line shows the trend rather than the noise
+        blue = [(curve[i][0], sum(c[1] for c in curve[max(0, i - k + 1):i + 1]) / min(k, i + 1)) for i in range(len(curve))]
+        orange = [(h["step"], float(h["val"])) for h in history if h.get("val") is not None]
+        if len(blue) < 2 and len(orange) < 2:
+            canvas.create_text(width // 2, height // 2, text="The chart starts with its first steps.", fill="#666666", font=small)
+            return
+        left, right, top, bottom = 60, width - 16, 16, height - 30
+        vals = [v for _, v in blue] + [v for _, v in orange]
+        lo, hi = min(vals), max(vals)
+        hi = hi if hi > lo else lo + 1.0
+        steps = [st for st, _ in blue] + [st for st, _ in orange]
+        s0, s1 = min(steps), max(steps)
+        span = max(1, s1 - s0)
+
+        def xy(step: float, v: float) -> tuple[float, float]:
+            return (left + (step - s0) / span * (right - left), bottom - (v - lo) / (hi - lo) * (bottom - top))
+
+        canvas.create_line(left, top, left, bottom, right, bottom, fill="#999999")
+        for v in (lo, (lo + hi) / 2, hi):
+            y = xy(s0, v)[1]
+            canvas.create_line(left - 3, y, right, y, fill="#eeeeee")
+            canvas.create_text(left - 6, y, text=f"{v:.2f}", anchor="e", fill="#666666", font=("Segoe UI", 8))
+        canvas.create_text(left, bottom + 14, text=f"step {s0:,}", anchor="w", fill="#666666", font=("Segoe UI", 8))
+        canvas.create_text(right, bottom + 14, text=f"step {s1:,}", anchor="e", fill="#666666", font=("Segoe UI", 8))
+        if len(blue) >= 2:
+            canvas.create_line(*[c for st, v in blue for c in xy(st, v)], fill="#1f6fd1", width=2)
+        if len(orange) >= 2:
+            canvas.create_line(*[c for st, v in orange for c in xy(st, v)], fill="#e07b00", width=2)
+        for st, v in orange:
+            x, y = xy(st, v)
+            canvas.create_oval(x - 3, y - 3, x + 3, y + 3, fill="#e07b00", outline="")
+
+    def on_training_window() -> None:
+        """A window of its own that follows a training session: what it is doing, how far it has got, the
+        step and the loss, what it writes as it learns, the newest lesson and what it has learned."""
+        old = state.get("training_win")
+        if old is not None:
+            try:
+                if old.winfo_exists():
+                    old.lift()
+                    state["training_note"].set("")      # a note from an earlier session no longer applies
+                    return
+            except tk.TclError:
+                pass
+        win, frame, alive, note, _start = dialog("GaugeLM training", 860, 720)
+        state["training_win"], state["training_note"] = win, note
+        # The buttons are packed first, at the bottom, so a short screen can never hide them.
+        buttons_row = ttk.Frame(frame)
+        buttons_row.pack(side="bottom", fill="x", pady=(8, 0))
+        ttk.Label(frame, textvariable=note, wraplength=800, font=small).pack(side="bottom", anchor="w", pady=(4, 0))
+        ttk.Label(frame, text="GaugeLM training", font=huge).pack(anchor="w")
+        phase_var, detail_var, numbers_var = tk.StringVar(value="Starting..."), tk.StringVar(value=""), tk.StringVar(value="")
+        bar_var, bar_text = tk.DoubleVar(value=0.0), tk.StringVar(value="")
+        ttk.Label(frame, textvariable=phase_var, font=("Segoe UI", 13, "bold")).pack(anchor="w", pady=(2, 0))
+        ttk.Label(frame, textvariable=detail_var, wraplength=800, font=small).pack(anchor="w")
+        bar_row = ttk.Frame(frame)
+        bar_row.pack(fill="x", pady=(6, 2))
+        bar = ttk.Progressbar(bar_row, variable=bar_var, maximum=100, mode="determinate")
+        bar.pack(side="left", fill="x", expand=True)
+        ttk.Label(bar_row, textvariable=bar_text, font=small, width=26).pack(side="left", padx=(8, 0))
+        ttk.Label(frame, textvariable=numbers_var, wraplength=800, font=mid).pack(anchor="w", pady=(0, 6))
+        tabs = ttk.Notebook(frame)
+        tabs.pack(fill="both", expand=True)
+
+        def tab(title: str) -> Any:
+            page = ttk.Frame(tabs, padding=8)
+            tabs.add(page, text=title)
+            return page
+
+        def box(parent: Any, height: int) -> Any:
+            t = scrolledtext.ScrolledText(parent, wrap="word", font=small, height=height, padx=8, pady=6)
+            t.pack(fill="both", expand=True, pady=(2, 6))
+            t.configure(state="disabled")
+            return t
+
+        page = tab("Progress")
+        ttk.Label(page, text="How unsure it is about what comes next (lower is better). Blue: the text it trains on. "
+                             "Orange: text it has never trained on, which is the one that shows real learning.",
+                  wraplength=780, font=small).pack(anchor="w")
+        chart = tk.Canvas(page, width=760, height=220, background="white", highlightthickness=0)
+        chart.pack(fill="both", expand=True, pady=(4, 0))
+        chart.bind("<Configure>", lambda _evt: draw_chart(chart, shown.get("curve", []), shown.get("history", [])))
+        page = tab("What it writes")
+        opening_var = tk.StringVar(value="")
+        ttk.Label(page, textvariable=opening_var, wraplength=780, font=small).pack(anchor="w")
+        now_var, before_var = tk.StringVar(value="What it writes now"), tk.StringVar(value="Before this session")
+        ttk.Label(page, textvariable=now_var, font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(6, 0))
+        now_box = box(page, 5)
+        ttk.Label(page, textvariable=before_var, font=("Segoe UI", 10, "bold")).pack(anchor="w")
+        before_box = box(page, 4)
+        page = tab("Lessons")
+        lesson_var = tk.StringVar(value="No lesson yet this session.")
+        ttk.Label(page, textvariable=lesson_var, wraplength=780, font=("Segoe UI", 10, "bold")).pack(anchor="w")
+        lesson_box = box(page, 10)
+        page = tab("What it has learned")
+        learned_box = box(page, 12)
+        shown: dict[str, Any] = {}
+        busy = {"in": False}
+
+        def put(widget: Any, key: str, text: str) -> None:
+            if shown.get(key) == text:              # only when it changed, so the reader keeps their place
+                return
+            shown[key] = text
+            widget.configure(state="normal")
+            widget.delete("1.0", "end")
+            widget.insert("1.0", text)
+            widget.configure(state="disabled")
+
+        def lesson_text(item: dict[str, Any]) -> str:
+            kind = {"lesson": "A practice scene", "word": f"The word \u201c{item.get('word', '')}\u201d",
+                    "correct": "A corrected passage"}.get(item.get("kind", ""), f"A worked answer ({item.get('kind', 'task')})")
+            if item.get("student") and item.get("kind") not in ("lesson", "word", "correct"):
+                kind = f"A correction of its own attempt ({item.get('kind', 'task')})"
+            out = f"{kind}, from {item.get('teacher', 'a teacher')}"
+            out += f", which marked GaugeLM's own attempt {item['mark']:g} out of 10." if item.get("mark") is not None else "."
+            task = str(item.get("prompt", "")).strip()
+            if len(task) > 700:                     # the instruction is at the start and the end; the passage is between
+                task = task[:450].rstrip() + " [...] " + task[-200:].lstrip()
+            out += "\n\nThe task:\n" + task
+            if item.get("student"):
+                out += "\n\nWhat GaugeLM wrote:\n" + str(item["student"]).strip()
+            return out + "\n\nWhat it is taught to write:\n" + str(item.get("text", "")).strip()
+
+        def tick() -> None:
+            if busy["in"] or not alive():               # never inside itself (a stand-in toolkit may call back at once)
+                return
+            busy["in"] = True
+            try:
+                v = ctl.training_view()
+                phase_var.set(v["phase"])
+                detail_var.set(v["detail"])
+                numbers_var.set(v["numbers"])
+                frac = v["fraction"]
+                if frac is None:
+                    bar_text.set("")
+                else:
+                    bar_var.set(round(100 * frac, 1))
+                    what = ("of the lessons" if v["phase"] == "Being taught" else
+                            "of the time" if v["minutes"] is not None else "of this round of steps")
+                    bar_text.set(f"{frac:.0%} {what}")
+                if (len(v["curve"]), len(v["history"])) != shown.get("chart_size"):
+                    shown["chart_size"] = (len(v["curve"]), len(v["history"]))
+                    shown["curve"], shown["history"] = v["curve"], v["history"]
+                    draw_chart(chart, v["curve"], v["history"])
+                if v["opening"]:
+                    opening_var.set(f"Each sample starts from the same opening, taken from your library: "
+                                    f"\u201c{v['opening']}\u201d. Only what it has learned changes what follows.")
+                if v["now_sample"]:
+                    now_var.set(f"What it writes now (step {v['now_sample']['step']:,})")
+                    put(now_box, "now", v["opening"] + " " + v["now_sample"]["text"])
+                else:
+                    put(now_box, "now", "Its first sample comes at its first check; press 'Write a sample now' for one sooner.")
+                if v["before"]:
+                    before_var.set("Before this session")
+                    put(before_box, "before", v["opening"] + " " + v["before"])
+                elif v["first_sample"] and v["now_sample"] and v["first_sample"] is not v["now_sample"]:
+                    before_var.set(f"Earlier this session (step {v['first_sample']['step']:,})")
+                    put(before_box, "before", v["opening"] + " " + v["first_sample"]["text"])
+                else:
+                    put(before_box, "before", "It had not been trained before this session, so there is nothing to compare with yet.")
+                if v["latest"]:
+                    n = len(v["lessons"])
+                    lesson_var.set(f"The newest of {n} lesson{'' if n == 1 else 's'} this session")
+                    put(lesson_box, "lesson", lesson_text(v["latest"]))
+                put(learned_box, "learned", "\n\n".join(v["learned"]) or "Nothing measured yet: the first numbers come after its first check.")
+                if alive():
+                    root.after(1000, tick)       # scheduled while still marked busy: a call back at once returns at the top
+            finally:
+                busy["in"] = False
+
+        def on_sample() -> None:
+            if ctl.training()["running"]:
+                note.set(ctl.sample_now()["message"])
+                return
+
+            def work() -> dict[str, Any]:
+                return ctl.sample_now()
+
+            def done(res: dict[str, Any]) -> None:
+                if alive():
+                    note.set(res["message"])
+
+            run_bg(work, done, "GaugeLM is writing a sample...")
+
+        def on_pause_here() -> None:
+            note.set(ctl.pause_training()["message"])
+
+        for text, cmd in (("Pause training", on_pause_here), ("Write a sample now", on_sample),
+                          ("Close this window", win.destroy)):
+            ttk.Button(buttons_row, text=text, style="Mid.TButton", command=cmd).pack(side="left", padx=(0, 8))
+        ttk.Label(buttons_row, text="Closing this window does not stop the training.", font=small).pack(side="left", padx=(8, 0))
+        tick()
 
     def on_doctor() -> None:
         """Check everything Gauge depends on, and say what to do about each problem."""
@@ -2322,6 +2592,7 @@ def run_studio(cfg: GaugeConfig, db: Database) -> None:  # pragma: no cover - ne
         ttk.Button(choose, text="Find a stronger model", style="Mid.TButton", command=on_stronger).pack(side="left", padx=(8, 0))
         ttk.Button(choose, text="Claude...", style="Mid.TButton", command=lambda: on_claude(refresh)).pack(side="left", padx=(8, 0))
         ttk.Button(train, text="Free helpers...", style="Mid.TButton", command=lambda: on_helpers(refresh)).pack(side="left", padx=(10, 0))
+        ttk.Button(grow_row, text="Show training", style="Mid.TButton", command=on_training_window).pack(side="right")
         ttk.Button(train, text="How well does it understand?", style="Mid.TButton",
                    command=lambda: start(ctl.understanding, "Measuring how GaugeLM uses context...")).pack(side="left", padx=(10, 0))
         for row, pair in ((grow_row, (("Grow GaugeLM", on_grow), ("Grow the vocabulary", on_vocab))),
@@ -2488,7 +2759,7 @@ def run_studio(cfg: GaugeConfig, db: Database) -> None:  # pragma: no cover - ne
         ("Teach", [("Add books or your own writing...", on_teach), ("Teach character building...", on_characters),
                    ("Change the AI that writes...", on_engine), ("Free AI helpers...", on_helpers),
                    ("Start training GaugeLM", lambda: start_training(None, UNTIL_PAUSED)),
-                   ("Pause training", on_pause_training)]),
+                   ("Show training progress...", on_training_window), ("Pause training", on_pause_training)]),
         ("Settings", [("Switches...", on_switches), ("Devices (processor and graphics cards)...", on_switches)]),
         ("Help", [("Check Gauge for problems...", on_doctor), ("About and version", on_about)]),
     ):

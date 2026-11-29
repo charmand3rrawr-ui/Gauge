@@ -161,7 +161,8 @@ def _fake_tkinter(picked_folder):
     tk.StringVar = tk.BooleanVar = tk.DoubleVar = _Var
     tk.TclError = type("TclError", (Exception,), {})
     ttk = types.ModuleType("tkinter.ttk")
-    for name in ("Frame", "Label", "Button", "Progressbar", "Style", "Scrollbar", "Checkbutton", "Scale", "Combobox", "Entry"):
+    for name in ("Frame", "Label", "Button", "Progressbar", "Style", "Scrollbar", "Checkbutton", "Scale", "Combobox", "Entry",
+                 "Notebook"):
         setattr(ttk, name, _Widget)
     ttk.Entry = _Entry
     _Entry.made = []

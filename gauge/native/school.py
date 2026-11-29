@@ -415,7 +415,16 @@ def session(cfg: Any, texts: list[str], want: int = 8, should_stop: Optional[Cal
         plan.append(kind if (kind == "lessons" or texts) else "lessons")
     excerpts = passages(texts, sum(1 for k in plan if k in ("tutor", "answers")), rng)
     hard = _hard_words(student, texts, state, sum(1 for k in plan if k == "words"), rng) if "words" in plan else []
-    for kind in plan:
+    latest: dict[str, Any] = {}
+
+    def keep(path: Path, row: dict[str, Any]) -> None:   # every row written, and the newest one for anyone watching
+        _append(path, row)
+        latest.clear()
+        latest.update({"kind": row.get("task", ""), "prompt": str(row.get("prompt", ""))[:1200],
+                       "text": str(row.get("response", ""))[:600], "mark": row.get("mark"), "word": row.get("word", ""),
+                       "teacher": row.get("teacher", ""), "student": str(row.get("student", ""))[:300]})
+
+    for done, kind in enumerate(plan):
         if stop():
             break
         try:
@@ -428,7 +437,7 @@ def session(cfg: Any, texts: list[str], want: int = 8, should_stop: Optional[Cal
                                    max_tokens=int(n * 1.8) + 40, purpose="school:lesson")
                 state["lessons"] = idx + 1
                 if len(text.split()) >= 15:
-                    _append(datasets / FILES["lessons"], {"task": "lesson", "level": level, "prompt": LESSON_TASK.format(**seed),
+                    keep(datasets / FILES["lessons"], {"task": "lesson", "level": level, "prompt": LESSON_TASK.format(**seed),
                                                           "response": text, "teacher": teacher.name, "licence": teacher.licence})
                     made["lessons"] += 1
                 continue
@@ -440,7 +449,7 @@ def session(cfg: Any, texts: list[str], want: int = 8, should_stop: Optional[Cal
                                      max_tokens=200, purpose="school:word")
                 state["words"][w["word"]] = w["surprise"]
                 if w["word"].lower() in answer.lower():
-                    _append(datasets / FILES["words"], {"task": "word", "word": w["word"], "surprise": w["surprise"],
+                    keep(datasets / FILES["words"], {"task": "word", "word": w["word"], "surprise": w["surprise"],
                                                         "prompt": WORD_TASK.format(word=w["word"], sentence=w["sentence"]),
                                                         "response": answer, "teacher": teacher.name, "licence": teacher.licence})
                     made["words"] += 1
@@ -453,7 +462,7 @@ def session(cfg: Any, texts: list[str], want: int = 8, should_stop: Optional[Cal
                 prompt = template.format(excerpt=excerpt, n=max_words)
                 answer = teacher.ask(prompt, temperature=0.8, max_tokens=int(max_words * 1.6) + 30, purpose="distill")
                 if answer:
-                    _append(datasets / FILES["answers"], {"task": task, "prompt": prompt, "response": answer,
+                    keep(datasets / FILES["answers"], {"task": task, "prompt": prompt, "response": answer,
                                                           "teacher": teacher.name, "licence": teacher.licence})
                     made["answers"] += 1
                 continue
@@ -468,7 +477,7 @@ def session(cfg: Any, texts: list[str], want: int = 8, should_stop: Optional[Cal
                 _note_mark(state, task, mark, step)
                 marks.append(mark)
             if better:
-                _append(datasets / FILES["tutor"], {"task": task, "prompt": prompt, "response": better, "student": attempt,
+                keep(datasets / FILES["tutor"], {"task": task, "prompt": prompt, "response": better, "student": attempt,
                                                     "mark": mark, "teacher": teacher.name, "licence": teacher.licence})
                 made["tutored"] += 1
         except Exception as e:
@@ -484,7 +493,7 @@ def session(cfg: Any, texts: list[str], want: int = 8, should_stop: Optional[Cal
                 teacher = left[state["sessions"] % len(left)]
         finally:
             if progress:
-                progress({"teacher": teacher.name, **made})
+                progress({"teacher": teacher.name, **made, "done": done + 1, "want": len(plan), "latest": dict(latest)})
     state["sessions"] += 1
     state["last"] = {"teacher": first.name, "at": time.strftime("%Y-%m-%dT%H:%M:%S"), **made}
     _save(datasets, state)

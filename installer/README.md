@@ -225,6 +225,30 @@ Press **Change the AI** (or **Teach > Change the AI that writes...** in the menu
 
 While training runs, the other buttons wait; pause it when you want to write.
 
+### Watching GaugeLM learn
+
+When training starts, a window of its own opens: **GaugeLM training**. It follows the whole session,
+first the lessons from its teachers, then the training itself. Closing it does not stop the training;
+**Teach > Show training progress...** (or **Show training** in Change the AI) opens it again.
+
+- At the top: what it is doing now, a progress bar (of the lessons, of the time you chose, or of the
+  current round of steps when it runs until you pause), the step, the loss, its speed and the time.
+- **Progress**: a chart of how unsure it is about what comes next. Blue is the text it trains on, at
+  every step. Orange is text it has never trained on, at each check (every 25 steps); that is the line
+  that shows real learning, because a model can learn its training text by heart without getting
+  better at writing.
+- **What it writes**: it continues the same opening line from your library every few minutes, so you
+  can watch its writing change. Beside it is what it wrote before this session began. **Write a
+  sample now** asks for one straight away.
+- **Lessons**: the newest lesson from its teachers: the task, what GaugeLM wrote itself (when it was a
+  correction), the teacher's mark, and what it is taught to write instead.
+- **What it has learned**: how unsure it is about unseen text now against the start of the session,
+  how much it has read, what this session taught it, the tutor's marks, the words it has been taught,
+  how many worked examples of each kind it trains on, and its size.
+
+The loss and the marks are measurements of a model's guesses, not of good writing; they show whether it
+is improving, and the samples show what that improvement looks like.
+
 ### How GaugeLM learns while the downloaded model does the writing
 
 Using the downloaded model does not hold GaugeLM back: it is GaugeLM's teacher. GaugeLM learns from
