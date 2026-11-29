@@ -2925,7 +2925,8 @@ def _native_docs(c: Ctx, since: Optional[str] = None):
 
     seed_lessons.sync(c.cfg.models_dir / "datasets", c.cfg.native.seed_data)     # there only while its switch is on
 
-    return gather_texts(c.db, c.cfg.projects_dir, c.cfg.models_dir / "datasets", since=since)
+    return gather_texts(c.db, c.cfg.projects_dir, c.cfg.models_dir / "datasets", since=since,
+                        library_only=c.cfg.native.library_only)
 
 
 @native.command("train")

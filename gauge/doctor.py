@@ -199,6 +199,9 @@ def _gaugelm(cfg: Any, db: Any) -> list[Finding]:
 def _teachers(cfg: Any, db: Any) -> list[Finding]:
     if cfg.llm.provider == "fake":
         return []
+    if cfg.native.library_only:
+        return [Finding("Teachers", "info", "Switched off: GaugeLM learns from your library alone.",
+                        "To let other models teach it again, tick 'Other models teach it' in the training window.")]
     from .native import school
 
     pool = school.teachers(cfg)

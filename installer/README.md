@@ -246,6 +246,14 @@ first the lessons from its teachers, then the training itself. Closing it does n
   how much it has read, what this session taught it, the tutor's marks, the words it has been taught,
   how many worked examples of each kind it trains on, and its size.
 
+**Other models teach it** (a tick box near the top) decides whether GaugeLM has teachers at all. Untick
+it and GaugeLM learns from **your library alone**: the books and writing you added. No other model
+teaches it, and everything another model wrote is left out of its training: lessons, worked examples,
+and the chapters written for your stories. It works in the middle of a session: lessons in progress
+stop, and training carries on from the step it reached with the library alone. Tick it again to bring
+the teachers and their lessons back. The same switch is in **Switches** ("GaugeLM learns from the
+library alone"); `gauge native train` and the daemon follow it too.
+
 The loss and the marks are measurements of a model's guesses, not of good writing; they show whether it
 is improving, and the samples show what that improvement looks like.
 

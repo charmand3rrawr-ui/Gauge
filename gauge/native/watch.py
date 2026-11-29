@@ -79,7 +79,7 @@ class TrainingView:
                 "pass_steps": 0, "first_step": None, "pass_start": None, "step": 0, "history": [], "rate": None,
                 "tokens_seen": 0, "lessons": [], "taught": {}, "teacher": "", "teach_done": 0, "teach_want": 0,
                 "opening": "", "before": None, "samples": [], "result": "", "first_val": None, "last_sample_at": 0.0,
-                "words": [], "marks": [], "curve": [],
+                "words": [], "marks": [], "curve": [], "library_only": None, "chapters": 0, "examples": 0, "switches": [],
             }
         self._learned_at = 0.0
         self._learned: list[str] = []
@@ -125,7 +125,19 @@ class TrainingView:
             self.s["step"], self.s["tokens_seen"] = st, int(rec.get("tokens_seen", 0) or 0)
             self.s["rate"] = rec.get("tok_per_s")
             self.s["phase"] = "Training"
-            self.s["detail"] = "It reads your library and its lessons and adjusts itself a little after each batch."
+            if not str(self.s["detail"]).startswith("Switched"):       # the note about a switch stays until the next one
+                self.s["detail"] = ("It reads your library and adjusts itself a little after each batch." if self.s.get("library_only")
+                                    else "It reads your library and its lessons and adjusts itself a little after each batch.")
+
+    def source(self, library_only: bool, chapters: int, examples: int, switched: bool = False) -> None:
+        """What it trains on: the library alone, or everything (and whether that was just switched)."""
+        with self._lock:
+            self.s.update(library_only=bool(library_only), chapters=int(chapters), examples=int(examples))
+            if switched:
+                self.s["switches"].append({"step": self.s["step"], "library_only": bool(library_only)})
+                self.s["phase"] = "Training"
+                self.s["detail"] = ("Switched: from here on it learns from your library alone." if library_only else
+                                    "Switched: from here on it learns from its teachers' lessons as well as your library.")
 
     def tick(self, step: int, loss: Optional[float] = None) -> None:
         """Every step, between the checks: the count, and that step's loss for the chart."""
@@ -140,7 +152,8 @@ class TrainingView:
                     self.s["curve"] = curve[:1000:2] + curve[1000:]
             if self.s["phase"] != "Training":
                 self.s["phase"] = "Training"
-                self.s["detail"] = "It reads your library and its lessons and adjusts itself a little after each batch."
+                self.s["detail"] = ("It reads your library and adjusts itself a little after each batch." if self.s.get("library_only")
+                                    else "It reads your library and its lessons and adjusts itself a little after each batch.")
 
     def ask_for_sample(self) -> None:
         self._want_sample.set()
@@ -217,6 +230,16 @@ class TrainingView:
 
     def _lines(self, s: dict[str, Any]) -> list[str]:
         lines: list[str] = []
+        if s.get("library_only") is not None:
+            if s["library_only"]:
+                lines.append(f"What it trains on: your library alone ({s['chapters']:,} chapters of the books and writing "
+                             "you added). No other model teaches it, and nothing a model wrote is included.")
+            else:
+                lines.append(f"What it trains on: {s['chapters']:,} chapters (your library and your stories) and "
+                             f"{s['examples']:,} worked examples, most of them written by its teachers.")
+        for sw in s.get("switches") or []:
+            lines.append(f"At step {sw['step']:,} it was switched to "
+                         + ("the library alone." if sw["library_only"] else "learning from its teachers as well."))
         hist = [h for h in s["history"] if h.get("val") is not None]
         if hist:
             now, first = choices(hist[-1]["val"]), choices(s["first_val"])
@@ -270,7 +293,11 @@ def learned_lines(cfg: Any) -> list[str]:
     if counts:
         say = {"answers": "worked answers", "tutor": "corrections", "lessons": "practice scenes", "words": "word lessons",
                "checks": "corrected passages"}
-        out.append("Worked examples it trains on: " + ", ".join(f"{n:,} {say.get(k, k)}" for k, n in counts.items()) + ".")
+        listed = ", ".join(f"{n:,} {say.get(k, k)}" for k, n in counts.items())
+        if getattr(cfg.native, "library_only", False):
+            out.append(f"Worked examples kept on file but left out while it learns from the library alone: {listed}.")
+        else:
+            out.append(f"Worked examples it trains on: {listed}.")
     st = NativeTrainer(cfg.native_dir).status()
     if st.get("trained"):
         try:

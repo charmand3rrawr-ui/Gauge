@@ -148,6 +148,14 @@ class _Entry(_Widget):
         _Entry.made.append(self)
 
 
+class _Check(_Widget):
+    made: list = []
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        _Check.made.append(self)
+
+
 class _Listbox(_Widget):
     def __init__(self, *a, **k):
         super().__init__(*a, **k)
@@ -165,7 +173,9 @@ def _fake_tkinter(picked_folder):
                  "Notebook"):
         setattr(ttk, name, _Widget)
     ttk.Entry = _Entry
+    ttk.Checkbutton = _Check
     _Entry.made = []
+    _Check.made = []
     scrolled = types.ModuleType("tkinter.scrolledtext")
     scrolled.ScrolledText = _Widget
     shown: list = []

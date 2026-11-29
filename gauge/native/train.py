@@ -62,8 +62,11 @@ def preset_config(size: str, vocab_size: Optional[int] = None) -> ModelConfig:
 # Corpus
 # --------------------------------------------------------------------------------------
 def gather_texts(db: Database, projects_dir: Optional[Path] = None, datasets_dir: Optional[Path] = None,
-                 since: Optional[str] = None) -> list[tuple[str, str]]:
-    """(kind, text) documents. kind is 'prose' or 'chat:<prompt>' for instruction rows."""
+                 since: Optional[str] = None, library_only: bool = False) -> list[tuple[str, str]]:
+    """(kind, text) documents. kind is 'prose' or 'chat:<prompt>' for instruction rows. With `library_only`, only
+    the library's books: nothing another model wrote (no worked examples, no chapters written for the stories)."""
+    if library_only:
+        projects_dir, datasets_dir = None, None
     docs: list[tuple[str, str]] = []
     for novel in db.novels():
         for ch in db.chapters(novel.key):

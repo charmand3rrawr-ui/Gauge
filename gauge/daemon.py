@@ -140,8 +140,10 @@ class Daemon:
             if tr.exists():
                 try:
                     since = (started - timedelta(days=1)).isoformat()
-                    docs = gather_texts(self.db, self.cfg.projects_dir, self.cfg.models_dir / "datasets", since=since) or \
-                        gather_texts(self.db, self.cfg.projects_dir, self.cfg.models_dir / "datasets")
+                    alone = self.cfg.native.library_only
+                    docs = gather_texts(self.db, self.cfg.projects_dir, self.cfg.models_dir / "datasets", since=since,
+                                        library_only=alone) or \
+                        gather_texts(self.db, self.cfg.projects_dir, self.cfg.models_dir / "datasets", library_only=alone)
                     out["native"] = tr.continue_training(docs, self.cfg.native.daemon_steps, time_budget_s=self.cfg.native.daemon_minutes * 60,
                                                          device=self.cfg.native.device)
                     if self.cfg.compute.distributed_training and self.cfg.compute.token:

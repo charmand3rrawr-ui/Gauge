@@ -119,6 +119,7 @@ class StudioController:
         from .native.watch import TrainingView
 
         self._view = TrainingView()                          # what the training window shows
+        self._reshape = threading.Event()                   # set when what GaugeLM trains on is switched mid-session
 
     def status(self) -> dict[str, Any]:
         from .llm import make_llm
@@ -739,7 +740,7 @@ class StudioController:
             found = BookFinder(self.cfg, self.db).run_if_due()     # only when switched on and a day has passed
             if found and found["added"]:
                 log.info("the finder added %d novel(s) before training", len(found["added"]))
-            prose = permitted_texts(self.db, self.cfg.projects_dir)
+            prose = permitted_texts(self.db, None if self.cfg.native.library_only else self.cfg.projects_dir)
             if not prose:
                 result = {"trained": False, "step": 0, "lessons": 0, "paused": False,
                           "message": "There is nothing to train on yet. Add books or your own writing first."}
@@ -747,6 +748,7 @@ class StudioController:
             with view._lock:
                 view.s["opening"] = opening_line([t for _, t in prose])
             self._pause.clear()
+            self._reshape.clear()
             self._training.update(running=True, step=0, loss=None)
             try:
                 result = self._train_session(prose, minutes, progress, teach)
@@ -754,8 +756,42 @@ class StudioController:
             finally:
                 self._training["running"] = False
                 self._pause.clear()
+                self._reshape.clear()
         finally:
             view.finish(result)
+
+    def library_only(self, on: Optional[bool] = None) -> dict[str, Any]:
+        """Whether GaugeLM learns from the library alone, and (with `on`) switching it. During a session the
+        change takes effect at once: lessons stop, and training carries on from the step it reached with the
+        new set of text."""
+        if on is not None and bool(on) != self.cfg.native.library_only:
+            self.cfg.native.library_only = bool(on)
+            self.cfg.save()
+            if self._training["running"]:
+                self._reshape.set()
+        alone = self.cfg.native.library_only
+        running = self._training["running"]
+        if alone:
+            msg = ("GaugeLM now learns from your library alone: no other model teaches it, and nothing another model "
+                   "wrote is in its training (no lessons, no worked examples, no chapters written for your stories).")
+            msg += " The teaching has stopped and training carries on from the step it reached." if running and on is not None else ""
+        else:
+            msg = ("Other models teach GaugeLM again at the start of each training session, and it trains on their lessons, "
+                   "its worked examples and your stories' chapters as well as your library.")
+            msg += (" This session carries on with all of that from the step it reached; new lessons come at the next "
+                    "session's start.") if running and on is not None else ""
+        return {"library_only": alone, "message": msg}
+
+    def _training_docs(self) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+        """(prose, every document) that GaugeLM trains on now, following the library-alone switch."""
+        from .learn.corpus import permitted_texts
+        from .native import dedup, instruction_rows
+
+        if self.cfg.native.library_only:
+            prose = permitted_texts(self.db)                 # the library's books only: no chapters a model wrote
+            return prose, dedup(list(prose))
+        prose = permitted_texts(self.db, self.cfg.projects_dir)
+        return prose, dedup(prose + instruction_rows(self.cfg.models_dir / "datasets"))
 
     def training_view(self) -> dict[str, Any]:
         """What the training window shows: the phase, progress, step and loss, samples of its writing, the newest
@@ -835,12 +871,15 @@ class StudioController:
         """Who teaches GaugeLM and how it is doing, in a sentence or two."""
         from .native import school
 
+        card = self.report_card()
+        if self.cfg.native.library_only:
+            return ("GaugeLM learns from your library alone: no other model teaches it, and nothing a model wrote is in its "
+                    "training. Switch 'Other models teach it' on in the training window to change that.")
         try:
             pool = school.teachers(self.cfg)
         except Exception:
             pool = []
         names = [t.name for t in pool if not t.lead]
-        card = self.report_card()
         if pool and pool[0].lead:
             from .llm import claude
 
@@ -864,14 +903,14 @@ class StudioController:
             ModelConfig,
             NativeTrainer,
             TrainConfig,
-            dedup,
-            instruction_rows,
             preset_config,
         )
 
         datasets = self.cfg.models_dir / "datasets"
         lessons, taught = 0, ""
-        if teach:
+        if teach and self.cfg.native.library_only:
+            self._view.phase("No teacher", "GaugeLM learns from your library alone, so no other model teaches it.")
+        if teach and not self.cfg.native.library_only:
             # Free models teach it first: whichever chat models are installed take turns, answering Gauge's
             # tasks, correcting GaugeLM's own attempts and writing simple practice scenes.
             from .native import school
@@ -882,7 +921,8 @@ class StudioController:
                 if pool:
                     want = 6 if minutes is None else max(4, min(60, round(float(minutes) / 3)))
                     self._view.phase("Being taught", f"{pool[0].name} is getting ready to teach it.")
-                    got = school.session(self.cfg, [t for _, t in prose], want, should_stop=self._pause.is_set, pool=pool,
+                    got = school.session(self.cfg, [t for _, t in prose], want, pool=pool,
+                                         should_stop=lambda: self._pause.is_set() or self._reshape.is_set(),
                                          student=self._student(), step=int(NativeTrainer(self.cfg.native_dir).status().get("step", 0) or 0),
                                          progress=self._view.lesson)
                     lessons, taught = int(got["rows"]), str(got["message"])
@@ -898,7 +938,10 @@ class StudioController:
             seed_lessons.sync(datasets, self.cfg.native.seed_data)
         except Exception as e:
             log.warning("could not set out the starter lessons: %s", e)
-        docs = dedup(prose + instruction_rows(datasets))
+        self._reshape.clear()                    # a switch during the lessons is already honoured: they stopped
+        prose, docs = self._training_docs()
+        view = self._view
+        view.source(self.cfg.native.library_only, len(prose), sum(1 for kind, _ in docs if kind.startswith("chat:")))
         examples = sum(1 for kind, _ in docs if kind.startswith("chat:"))
         n = self.cfg.native
         mcfg = preset_config(n.size) if n.size else ModelConfig(vocab_size=n.vocab_size, block_size=n.block_size, n_layer=n.n_layer,
@@ -911,7 +954,6 @@ class StudioController:
         tcfg.devices = _devices.train_devices(self.cfg)      # several chosen devices share every step
         trainer = NativeTrainer(self.cfg.native_dir)
         resumed = trainer.exists()
-        view = self._view
         if resumed and view.s["opening"]:
             view.phase("Getting ready", "Loading GaugeLM and asking it to write a sample, to compare with later.")
             try:  # what it writes before this session, to set beside what it writes as it learns
@@ -941,8 +983,16 @@ class StudioController:
                 if left is not None and left <= 0:
                     break
                 res = trainer.train(docs, mcfg, tcfg, resume=trainer.exists(), progress=note, time_budget_s=left,
-                                    should_stop=self._pause.is_set, watch=view.watcher, tick=view.tick)
+                                    should_stop=lambda: self._pause.is_set() or self._reshape.is_set(),
+                                    watch=view.watcher, tick=view.tick)
                 self._training.update(step=int(res["step"]), loss=res.get("loss"))
+                if self._reshape.is_set() and not self._pause.is_set():
+                    # The library-alone switch changed: carry on from the step it reached, with the new set of text.
+                    self._reshape.clear()
+                    prose, docs = self._training_docs()
+                    examples = sum(1 for kind, _ in docs if kind.startswith("chat:"))
+                    view.source(self.cfg.native.library_only, len(prose), examples, switched=True)
+                    continue
                 if res.get("stopped") or deadline is None and self._pause.is_set():
                     break
                 if deadline is not None and time.monotonic() >= deadline:
@@ -2062,7 +2112,25 @@ def run_studio(cfg: GaugeConfig, db: Database) -> None:  # pragma: no cover - ne
         bar = ttk.Progressbar(bar_row, variable=bar_var, maximum=100, mode="determinate")
         bar.pack(side="left", fill="x", expand=True)
         ttk.Label(bar_row, textvariable=bar_text, font=small, width=26).pack(side="left", padx=(8, 0))
-        ttk.Label(frame, textvariable=numbers_var, wraplength=800, font=mid).pack(anchor="w", pady=(0, 6))
+        ttk.Label(frame, textvariable=numbers_var, wraplength=800, font=mid).pack(anchor="w", pady=(0, 4))
+        # The switch: may other models teach it, or does it learn from the library alone? It works mid-session.
+        teach_row = ttk.Frame(frame)
+        teach_row.pack(fill="x", pady=(0, 6))
+        teachers_var = tk.BooleanVar(value=not ctl.library_only()["library_only"])
+        source_var = tk.StringVar(value="")
+
+        def on_teachers() -> None:
+            res = ctl.library_only(not teachers_var.get())
+            note.set(res["message"])
+            source_var.set(source_line(res["library_only"]))
+
+        def source_line(alone: bool) -> str:
+            return ("Off: it learns from the books and writing in your library alone. Nothing another model wrote is used."
+                    if alone else "On: its teachers' lessons, its worked examples and your stories' chapters are used as well.")
+
+        ttk.Checkbutton(teach_row, text="Other models teach it", variable=teachers_var, command=on_teachers).pack(side="left")
+        ttk.Label(teach_row, textvariable=source_var, wraplength=600, font=small).pack(side="left", padx=(10, 0))
+        source_var.set(source_line(not teachers_var.get()))
         tabs = ttk.Notebook(frame)
         tabs.pack(fill="both", expand=True)
 
@@ -2162,6 +2230,11 @@ def run_studio(cfg: GaugeConfig, db: Database) -> None:  # pragma: no cover - ne
                     put(before_box, "before", v["opening"] + " " + v["first_sample"]["text"])
                 else:
                     put(before_box, "before", "It had not been trained before this session, so there is nothing to compare with yet.")
+                if v.get("library_only") is not None and teachers_var.get() == bool(v["library_only"]):
+                    teachers_var.set(not v["library_only"])          # switched elsewhere (Switches, another window)
+                    source_var.set(source_line(bool(v["library_only"])))
+                if v.get("library_only") and not v["latest"]:
+                    lesson_var.set("No lessons: GaugeLM is learning from your library alone.")
                 if v["latest"]:
                     n = len(v["lessons"])
                     lesson_var.set(f"The newest of {n} lesson{'' if n == 1 else 's'} this session")
