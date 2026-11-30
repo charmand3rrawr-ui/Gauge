@@ -16,6 +16,7 @@ from typing import Any, Optional
 
 from .config import GaugeConfig
 from .db import Database
+from .native.memfit import NotEnoughMemory
 
 log = logging.getLogger(__name__)
 
@@ -826,6 +827,21 @@ class StudioController:
             view.s["samples"] = (view.s["samples"] + [{"step": step, "text": text, "at": time.time()}])[-20:]
         return {"message": f"GaugeLM at step {step:,} wrote a sample.", "text": text}
 
+    def _release_gaugelm(self) -> None:
+        """Let go of the copy of GaugeLM the writer holds, and give its graphics memory back, so training (which
+        needs several times more) has the room. The writer loads it again when it next writes."""
+        if self.cfg.llm.provider == "native":
+            self._pipe = None
+        import gc
+
+        gc.collect()
+        try:
+            import cupy as cp  # type: ignore
+
+            cp.get_default_memory_pool().free_all_blocks()
+        except Exception:
+            pass
+
     def _student(self) -> Any:
         """GaugeLM as it is now, for the tutor to set tasks to. None until it has been trained, or when
         tutoring is switched off."""
@@ -952,6 +968,7 @@ class StudioController:
         from .compute import devices as _devices
 
         tcfg.devices = _devices.train_devices(self.cfg)      # several chosen devices share every step
+        self._release_gaugelm()                              # the writer's copy of GaugeLM must not sit in memory beside it
         trainer = NativeTrainer(self.cfg.native_dir)
         resumed = trainer.exists()
         if resumed and view.s["opening"]:
@@ -975,6 +992,7 @@ class StudioController:
                 progress(rec)
 
         res: dict[str, Any] = {}
+        memory_notes: list[str] = []
         try:
             # One pass of the trainer is `native.steps` long. Keep going, pass after pass, until the time is
             # up or a pause is asked for; every pass carries on from the checkpoint the last one saved.
@@ -984,7 +1002,8 @@ class StudioController:
                     break
                 res = trainer.train(docs, mcfg, tcfg, resume=trainer.exists(), progress=note, time_budget_s=left,
                                     should_stop=lambda: self._pause.is_set() or self._reshape.is_set(),
-                                    watch=view.watcher, tick=view.tick)
+                                    watch=view.watcher, tick=view.tick, notice=view.notice)
+                memory_notes.extend(n for n in res.get("memory_notes", []) if n not in memory_notes)
                 self._training.update(step=int(res["step"]), loss=res.get("loss"))
                 if self._reshape.is_set() and not self._pause.is_set():
                     # The library-alone switch changed: carry on from the step it reached, with the new set of text.
@@ -997,6 +1016,10 @@ class StudioController:
                     break
                 if deadline is not None and time.monotonic() >= deadline:
                     break
+        except NotEnoughMemory as e:  # even one passage at a time does not fit: say what to do, not the library's words
+            self._release_gaugelm()
+            return {"trained": False, "step": int(trainer.status().get("step", 0) or 0), "lessons": lessons, "paused": False,
+                    "message": str(e) + " What it had learned before is saved and safe."}
         except ValueError as e:  # the corpus is too small to cut into training windows
             return {"trained": False, "step": 0, "lessons": lessons, "paused": False,
                     "message": f"Not enough text to train on yet ({e}). Add more material, a few books is a good start, and try again."}
@@ -1011,6 +1034,8 @@ class StudioController:
               f"{len(docs) - examples} chapters and {examples} worked example{'' if examples == 1 else 's'} ({chars:,} characters). "
         if lessons:
             msg += taught + " "
+        if memory_notes:
+            msg += memory_notes[-1] + " "
         msg += (f"It is at step {res['step']}" + (f", loss {res['loss']} (lower is better)" if res.get("loss") is not None else "") + ". "
                 + ("It carried on from where it stopped. " if resumed else "")
                 + ("Progress is saved; press Start training to carry on." if paused

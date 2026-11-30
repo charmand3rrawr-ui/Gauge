@@ -53,13 +53,26 @@ def weights(cfg: ModelConfig) -> int:
     return n_params(cfg)
 
 
+def working_bytes(cfg: ModelConfig, passages: int = 1) -> int:
+    """Roughly the working memory one training step takes on top of the weights, for this many passages at once:
+    per layer, about sixteen copies of each piece's vector and two attention tables per head (the scores and the
+    weights made from them, kept for the backward pass), and three copies of the guesses over the vocabulary at
+    the end. An estimate, to warn before running out; training fits itself into what it has (memfit.py)."""
+    T, C = int(cfg.block_size), int(cfg.n_embd)
+    per_piece = cfg.n_layer * (16 * C + 2 * cfg.n_head * T) + 3 * cfg.vocab_size
+    return int(4 * max(1, passages) * T * per_piece)
+
+
 def needs(cfg: ModelConfig) -> dict[str, Any]:
     """What a model of this shape takes: memory to hold and to train, text worth training on, and work."""
     n = weights(cfg)
     tokens = n * TOKENS_PER_WEIGHT
-    return {"weights": n, "hold_bytes": n * 4, "train_bytes": n * 16, "tokens": tokens, "operations": 6.0 * n * tokens,
+    per_passage = working_bytes(cfg, 1)
+    return {"weights": n, "hold_bytes": n * 4, "train_bytes": n * 16, "passage_bytes": per_passage, "tokens": tokens,
+            "operations": 6.0 * n * tokens,
             "times_all_text": tokens / ALL_TEXT_TOKENS,
-            "line": (f"{count(n)} weights. To hold it: {memory(n * 4)} of memory. To train it: about {memory(n * 16)}. "
+            "line": (f"{count(n)} weights. To hold it: {memory(n * 4)} of memory. To train it: about {memory(n * 16)}, plus about "
+                     f"{memory(per_passage)} for each passage it trains on at once. "
                      f"Text worth training it on: about {count(tokens)} tokens"
                      + (f", roughly {tokens / ALL_TEXT_TOKENS:.0f} times all the good text thought to exist." if tokens > ALL_TEXT_TOKENS
                         else "."))}
@@ -90,7 +103,7 @@ def ensure_fits(cfg: ModelConfig, device: str = "cpu", training: bool = True) ->
     have = available_bytes(device)
     if have <= 0:
         return
-    need = weights(cfg) * (16 if training else 4)
+    need = weights(cfg) * (16 if training else 4) + (working_bytes(cfg, 1) if training else 0)   # one passage at a time
     if need > have:
         raise SizeError(f"This size has {count(weights(cfg))} weights and needs about {memory(need)} of memory to "
                         f"{'train' if training else 'run'}; this computer has {memory(have)}. Choose a smaller size, or, on a "

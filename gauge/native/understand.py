@@ -39,6 +39,25 @@ def _log_probs(logits: np.ndarray) -> np.ndarray:
     return z - np.log(np.exp(z).sum(axis=-1, keepdims=True))
 
 
+def _last_log_probs(model: GaugeLM, rows: np.ndarray, group: int = 8) -> np.ndarray:
+    """The model's guesses for the token after each row, a few rows at a time: all 96 at once would need the
+    memory of a training batch twelve times the usual size. Fewer still if even that runs out."""
+    from .memfit import free, is_out_of_memory
+
+    out = []
+    i = 0
+    while i < len(rows):
+        try:
+            out.append(_log_probs(to_numpy(model.forward(rows[i:i + group])[0])[:, -1, :]))
+            i += group
+        except Exception as e:
+            if not is_out_of_memory(e) or group == 1:
+                raise
+            free(model.xp)
+            group = max(1, group // 2)
+    return np.concatenate(out, axis=0)
+
+
 def _ids(tok: Any, text: str, limit: int) -> np.ndarray:
     return np.array(tok.encode(text)[:limit], dtype=np.int64)
 
@@ -57,8 +76,8 @@ def context_use(model: GaugeLM, tok: Any, text: str, samples: int = 96, seed: in
     full = np.stack([ids[t - long:t] for t in at])
     short = np.stack([ids[t - SHORT:t] for t in at])
     target = ids[at]
-    lp_full = _log_probs(to_numpy(model.forward(full)[0])[:, -1, :])
-    lp_short = _log_probs(to_numpy(model.forward(short)[0])[:, -1, :])
+    lp_full = _last_log_probs(model, full)
+    lp_short = _last_log_probs(model, short)
     rows = np.arange(len(at))
     loss_full, loss_short = float(-lp_full[rows, target].mean()), float(-lp_short[rows, target].mean())
     order = np.argsort(-lp_full, axis=-1)[:, :5]

@@ -469,6 +469,13 @@ which usually includes your Windows user name). `gauge doctor` prints the same c
 - **The checklist shows `[FAIL] The AI answers`.** Open the Ollama app (the llama icon in the Start
   menu), then run the installer again. If the computer is short on memory, pick the small model:
   `set GAUGE_MODEL=llama3.2:3b` and run it again.
+- **"Out of memory allocating ... bytes"** while GaugeLM trained on the graphics card. Fixed: when the card runs
+  short, GaugeLM now trains on fewer passages at a time and adds up more of them before each update, so it
+  learns the same, a little more slowly. It remembers what fitted for next time. If even one passage at a
+  time does not fit in its share of the card under the capacity limit, it is allowed up to 90% of the
+  card's memory while it trains (how busy it keeps the card is still limited), and the training window
+  says so. Only if one passage does not fit in the whole card does it stop, with what to do: shrink
+  GaugeLM, or train it on the processor (Switches, Devices).
 - **"Story engine is OFF"** in Gauge Studio: open the Ollama app, then open Gauge Studio again.
 - **A model did not download.** The checklist names it. Run `ollama pull <that model>` in a terminal,
   or just run the installer again; it only fetches what is missing.

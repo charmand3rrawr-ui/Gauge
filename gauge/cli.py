@@ -2992,11 +2992,17 @@ def native_train(c: Ctx, size, steps, layers, embd, heads, kv_heads, block, voca
     def progress(rec):
         console.print(f"  step {rec['step']:>6}  loss {rec['loss']:.3f}  val {rec['val_loss']:.3f}  {rec['tok_per_s']} tok/s")
 
+    from .native.memfit import NotEnoughMemory
+
     try:
-        res = tr.train(docs, mcfg, tcfg, resume=resume, progress=progress, time_budget_s=minutes * 60 if minutes else None)
+        res = tr.train(docs, mcfg, tcfg, resume=resume, progress=progress, time_budget_s=minutes * 60 if minutes else None,
+                       notice=lambda text: console.print(f"[yellow]{text}[/]", highlight=False))
     except KeyboardInterrupt:
         console.print("[yellow]stopped; last checkpoint kept[/]")
         return
+    except NotEnoughMemory as e:
+        console.print(f"[red]{e}[/]", highlight=False)
+        sys.exit(1)
     console.print_json(json.dumps(res))
     if distributed:
         from .compute import DistributedTrainer, Pool
@@ -3024,12 +3030,17 @@ def native_train(c: Ctx, size, steps, layers, embd, heads, kv_heads, block, voca
 def native_continue(c: Ctx, steps, minutes) -> None:
     """Keep learning from new material (what the daemon does each cycle)."""
     from .native import NativeTrainer
+    from .native.memfit import NotEnoughMemory
 
     tr = NativeTrainer(c.cfg.native_dir)
     docs = _native_docs(c)
-    res = tr.continue_training(docs, steps or c.cfg.native.daemon_steps, time_budget_s=(minutes or c.cfg.native.daemon_minutes) * 60,
-                               progress=lambda r: console.print(f"  step {r['step']} loss {r['loss']:.3f} val {r['val_loss']:.3f}"),
-                               device=c.cfg.native.device)
+    try:
+        res = tr.continue_training(docs, steps or c.cfg.native.daemon_steps, time_budget_s=(minutes or c.cfg.native.daemon_minutes) * 60,
+                                   progress=lambda r: console.print(f"  step {r['step']} loss {r['loss']:.3f} val {r['val_loss']:.3f}"),
+                                   device=c.cfg.native.device)
+    except NotEnoughMemory as e:
+        console.print(f"[red]{e}[/]", highlight=False)
+        sys.exit(1)
     console.print_json(json.dumps(res))
 
 

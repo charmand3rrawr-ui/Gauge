@@ -56,7 +56,7 @@ def test_a_size_that_does_not_fit_is_refused_with_the_numbers(monkeypatch, tmp_p
     with pytest.raises(sizing.SizeError) as e:
         sizing.ensure_fits(big)
     said = str(e.value)
-    assert "20.0 trillion weights" in said and "320.6 TB" in said and "this computer has 32.0 GB" in said and "native.memory_check" in said
+    assert "20.0 trillion weights" in said and "15.4 PB" in said and "this computer has 32.0 GB" in said and "native.memory_check" in said
     sizing.ensure_fits(ModelConfig(**PRESETS["tiny"]))                       # a size that fits passes silently
     with pytest.raises(sizing.SizeError):
         sizing.ensure_fits(big, training=False)                              # too big even just to run

@@ -205,12 +205,14 @@ class NativeTrainer:
               progress: Optional[Callable[[dict[str, Any]], None]] = None, time_budget_s: Optional[float] = None,
               should_stop: Optional[Callable[[], bool]] = None,
               watch: Optional[Callable[[Any, Any, dict[str, Any]], None]] = None,
-              tick: Optional[Callable[[int, float], None]] = None) -> dict[str, Any]:
+              tick: Optional[Callable[[int, float], None]] = None,
+              notice: Optional[Callable[[str], None]] = None) -> dict[str, Any]:
         """`should_stop` is asked after every step; when it says yes the model is saved and training returns,
         so a pause never loses work and `resume=True` carries on from that step. `watch(model, tokenizer, rec)`
         is called after each evaluation, with the model as it is at that moment (to show what it writes now);
         it must not change the model, and a failure in it never stops training. `tick(step, loss)` is told every
-        step, with that step's loss."""
+        step, with that step's loss. `notice(text)` hears, in a sentence, when training had to change how it fits
+        in memory (see memfit.py): running out of memory makes it train on fewer passages at a time, not stop."""
         rng = np.random.default_rng(tcfg.seed)
         if resume and self.exists():
             model, tok = self.load(device=tcfg.device)
@@ -232,9 +234,37 @@ class NativeTrainer:
         n_val = max(model.cfg.block_size * 2, len(data) // 20)
         train_data, val_data = data[:-n_val], data[-n_val:]
         block = model.cfg.block_size
-        gen_all = batches(train_data, block, tcfg.batch_size, rng)
-        gen_prose = batches(prose, block, tcfg.batch_size, rng) if len(prose) > block + 1 else gen_all
-        gen_chat = batches(chat, block, tcfg.batch_size, rng) if len(chat) > block + 1 else gen_all
+        from . import memfit
+
+        on_gpu = xp is not np
+        notes: list[str] = []
+
+        def tell(text: str) -> None:
+            notes.append(text)
+            log.warning("native train: %s", text)
+            if notice is not None:
+                notice(text)
+
+        # What fitted in memory last time for this model on this kind of device: start there, not by running out again.
+        fit = memfit.remembered(self.dir, model.n_params(), block, on_gpu)
+        if fit.get("lifted") and on_gpu:
+            said = memfit.lift(xp)
+            if said:
+                tell(said)
+        if 0 < fit.get("batch", 0) < tcfg.batch_size:
+            per_update = tcfg.batch_size * max(1, tcfg.accum_steps)
+            tcfg.batch_size = fit["batch"]
+            tcfg.accum_steps = max(1, -(-per_update // tcfg.batch_size))
+        lifted = bool(fit.get("lifted"))
+
+        gens: dict[str, Any] = {}                # where batches come from; remade at a smaller size if memory runs short
+
+        def make_batches() -> None:
+            gens["all"] = batches(train_data, block, tcfg.batch_size, rng)
+            gens["prose"] = batches(prose, block, tcfg.batch_size, rng) if len(prose) > block + 1 else gens["all"]
+            gens["chat"] = batches(chat, block, tcfg.batch_size, rng) if len(chat) > block + 1 else gens["all"]
+
+        make_batches()
         opt = AdamW(model.p, lr=tcfg.lr, weight_decay=tcfg.weight_decay, xp=xp)
         t0 = time.monotonic()
         losses: list[float] = []
@@ -246,7 +276,6 @@ class NativeTrainer:
         from .. import limit
 
         governor = limit.compute()
-        on_gpu = xp is not np
         stopped = False
         team = None
         if len(tcfg.devices) > 1:                # several devices share every step (see parallel.py)
@@ -261,26 +290,57 @@ class NativeTrainer:
             grads = None
             def draw(frac: float = frac):
                 if tcfg.curriculum and len(chat) > block + 1 and rng.random() < (0.15 if frac < 0.66 else 0.6):
-                    return next(gen_chat)
+                    return next(gens["chat"])
                 if tcfg.curriculum and len(prose) > block + 1:
-                    return next(gen_prose)
-                return next(gen_all)
+                    return next(gens["prose"])
+                return next(gens["all"])
 
-            for _ in range(max(1, tcfg.accum_steps)):
-                if team is not None and len(team) > 1:      # one batch per device, at the same time
-                    g, loss, seen = team.step([draw() for _ in range(len(team))])
-                else:
-                    x, y = draw()
-                    _, loss, caches = model.forward(x, y)
-                    g = model.backward(caches)
-                    seen = x.size
-                if grads is None:
-                    grads = g
-                else:
-                    for k in grads:
-                        grads[k] += g[k]
-                losses.append(loss)
-                tokens_seen += seen
+            kept_losses, kept_tokens = len(losses), tokens_seen
+            while True:
+                try:
+                    for _ in range(max(1, tcfg.accum_steps)):
+                        if team is not None and len(team) > 1:      # one batch per device, at the same time
+                            g, loss, seen = team.step([draw() for _ in range(len(team))])
+                        else:
+                            x, y = draw()
+                            _, loss, caches = model.forward(x, y)
+                            g = model.backward(caches)
+                            caches = None
+                            seen = x.size
+                        if grads is None:
+                            grads = g
+                        else:
+                            for k in grads:
+                                grads[k] += g[k]
+                        g = None
+                        losses.append(loss)
+                        tokens_seen += seen
+                    break
+                except Exception as e:
+                    if not memfit.is_out_of_memory(e):
+                        raise
+                    # Out of memory: undo the half-done step, give the memory back, and fit the step into less.
+                    grads, g, caches = None, None, None
+                    del losses[kept_losses:]
+                    tokens_seen = kept_tokens
+                    memfit.free(xp)
+                    if tcfg.batch_size > 1:
+                        per_update = tcfg.batch_size * max(1, tcfg.accum_steps)
+                        tcfg.batch_size = max(1, tcfg.batch_size // 2)
+                        tcfg.accum_steps = max(1, -(-per_update // tcfg.batch_size))
+                        make_batches()
+                        tell(f"The {'graphics card' if on_gpu else 'computer'} ran short of memory, so GaugeLM now trains on "
+                             f"{tcfg.batch_size} passage{'' if tcfg.batch_size == 1 else 's'} at a time and adds up "
+                             f"{tcfg.accum_steps} of those before each update: it learns the same, a little more slowly.")
+                        memfit.remember(self.dir, model.n_params(), block, on_gpu, tcfg.batch_size, lifted)
+                        continue
+                    said = memfit.lift(xp) if not lifted else None          # nothing to lift on the processor
+                    if said:
+                        lifted = True
+                        tell(said)
+                        memfit.remember(self.dir, model.n_params(), block, on_gpu, tcfg.batch_size, lifted)
+                        continue
+                    raise memfit.too_big(xp, model.n_params(), block) from e
             if tcfg.accum_steps > 1:
                 for k in grads:
                     grads[k] /= tcfg.accum_steps
@@ -291,7 +351,7 @@ class NativeTrainer:
             if tick is not None:
                 tick(step, float(np.mean(losses[-max(1, tcfg.accum_steps):])))
             if step % tcfg.eval_every == 0 or step == total:
-                last_val = self.evaluate(model, val_data, rng, batches_n=4)
+                last_val = self.evaluate(model, val_data, rng, batches_n=4, batch=min(4, tcfg.batch_size))
                 rec = {"step": step, "loss": round(float(np.mean(losses[-tcfg.eval_every:])), 4), "val_loss": round(last_val, 4),
                        "grad_norm": round(norm, 3), "tokens_seen": tokens_seen, "tok_per_s": round(tokens_seen / max(1e-6, time.monotonic() - t0))}
                 log.info("native train %s", rec)
@@ -318,17 +378,28 @@ class NativeTrainer:
                 "val_loss": round(last_val, 4) if last_val is not None else None, "tokens_seen": tokens_seen,
                 "seconds": round(time.monotonic() - t0, 1), "n_params": model.n_params(), "corpus_tokens": int(len(data)),
                 "device": device_name(xp), "arch": model.cfg.arch, "stopped": stopped,
-                "devices": team.active if team is not None else [], "rested": team.rested if team is not None else []}
+                "devices": team.active if team is not None else [], "rested": team.rested if team is not None else [],
+                "batch_size": tcfg.batch_size, "accum_steps": tcfg.accum_steps, "memory_notes": notes}
 
-    def evaluate(self, model: GaugeLM, data: np.ndarray, rng: np.random.Generator, batches_n: int = 4) -> float:
+    def evaluate(self, model: GaugeLM, data: np.ndarray, rng: np.random.Generator, batches_n: int = 4, batch: int = 4) -> float:
+        """The loss on text it does not train on, `batch` passages at a time (no more than training fits in memory)."""
         if len(data) <= model.cfg.block_size + 1:
             return float("nan")
-        gen = batches(data, model.cfg.block_size, 4, rng)
+        from . import memfit
+
+        batch = max(1, int(batch))
+        gen = batches(data, model.cfg.block_size, batch, rng)
         vals = []
-        for _ in range(batches_n):
+        for _ in range(batches_n * max(1, 4 // batch)):          # the same amount of text, whatever the batch
             x, y = next(gen)
-            vals.append(model.forward(x, y)[1])
-        return float(np.mean(vals))
+            try:
+                vals.append(model.forward(x, y)[1])
+            except Exception as e:
+                if not memfit.is_out_of_memory(e):
+                    raise
+                memfit.free(model.xp)
+                break                                            # a short check is better than none
+        return float(np.mean(vals)) if vals else float("nan")
 
     def _save(self, model: GaugeLM, step: int, tokens_seen: int, val_loss: Optional[float], loss: float) -> None:
         model.save(self.dir, {"step": step})
@@ -340,10 +411,10 @@ class NativeTrainer:
         """Keep learning from new material without resetting weights (the daemon's path)."""
         if not self.exists():
             raise FileNotFoundError("no native model yet; run `gauge native train` first")
-        model, _ = self.load(device=device)
+        model_cfg = GaugeLM.load(self.dir, device="cpu").cfg   # only its shape: no second copy on the graphics card
         tcfg = TrainConfig(steps=steps, warmup=min(20, steps), lr=2e-4, min_lr=5e-5, eval_every=max(10, steps // 4),
                            checkpoint_every=max(10, steps // 2), device=device)
-        return self.train(docs, model.cfg, tcfg, resume=True, progress=progress, time_budget_s=time_budget_s)
+        return self.train(docs, model_cfg, tcfg, resume=True, progress=progress, time_budget_s=time_budget_s)
 
 
 def config_dict(mcfg: ModelConfig, tcfg: TrainConfig) -> dict[str, Any]:

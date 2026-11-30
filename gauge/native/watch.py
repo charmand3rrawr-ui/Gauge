@@ -125,7 +125,7 @@ class TrainingView:
             self.s["step"], self.s["tokens_seen"] = st, int(rec.get("tokens_seen", 0) or 0)
             self.s["rate"] = rec.get("tok_per_s")
             self.s["phase"] = "Training"
-            if not str(self.s["detail"]).startswith("Switched"):       # the note about a switch stays until the next one
+            if not str(self.s["detail"]).startswith("Switched") and not self.s.get("held_detail"):   # notes stay up
                 self.s["detail"] = ("It reads your library and adjusts itself a little after each batch." if self.s.get("library_only")
                                     else "It reads your library and its lessons and adjusts itself a little after each batch.")
 
@@ -138,6 +138,13 @@ class TrainingView:
                 self.s["phase"] = "Training"
                 self.s["detail"] = ("Switched: from here on it learns from your library alone." if library_only else
                                     "Switched: from here on it learns from its teachers' lessons as well as your library.")
+
+    def notice(self, text: str) -> None:
+        """Something the trainer had to change, in a sentence (fitting into memory): shown until the next one."""
+        with self._lock:
+            self.s.setdefault("notices", []).append(str(text))
+            self.s["detail"] = str(text)
+            self.s["held_detail"] = True
 
     def tick(self, step: int, loss: Optional[float] = None) -> None:
         """Every step, between the checks: the count, and that step's loss for the chart."""
@@ -237,6 +244,8 @@ class TrainingView:
             else:
                 lines.append(f"What it trains on: {s['chapters']:,} chapters (your library and your stories) and "
                              f"{s['examples']:,} worked examples, most of them written by its teachers.")
+        for text in dict.fromkeys(s.get("notices") or []):
+            lines.append("Memory: " + text)
         for sw in s.get("switches") or []:
             lines.append(f"At step {sw['step']:,} it was switched to "
                          + ("the library alone." if sw["library_only"] else "learning from its teachers as well."))
