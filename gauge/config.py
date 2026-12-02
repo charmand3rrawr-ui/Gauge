@@ -101,7 +101,9 @@ class NativeConfig(BaseModel):
     tutor: bool = True  # have a teacher mark and correct GaugeLM's own attempts, and drill what it is worst at
     word_exercises: int = 300  # word exercises made from the library each training session (0 = none)
     pair_drill: int = 1000  # right-and-wrong questions GaugeLM answers, then is marked on, each session (0 = none)
-    pairs_target: int = 1_000_000  # right-and-wrong pairs to make from your library (the 100,000 starter pairs come on top)
+    pairs_target: int = 0  # right-and-wrong pairs to make from your library; 0 = every distinct pair it can give
+    pair_test_every: int = 100  # while training, GaugeLM tests itself every this many steps (0 = never)
+    pair_test_size: int = 1000  # held-out pairs in each self-test (never drilled or trained on)
     pairs_starter: bool = True  # use the 1,100,000 pairs made from public-domain books that ship with Gauge
     library_only: bool = False  # train only on your library: no teacher, no model-written examples or chapters
     # The starter rows written for Gauge by Claude (see native/seed_lessons.py). Off until you switch it on:

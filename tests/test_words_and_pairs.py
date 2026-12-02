@@ -276,3 +276,43 @@ def test_a_studio_session_runs_the_exercises_the_drill_and_the_quiz(cfg, db, tmp
     from gauge.native import words as _w
 
     assert _w._load(cfg.models_dir / "datasets")["quiz"]                                 # the word quiz ran after training
+
+
+def test_the_self_test_is_held_out_and_scored_without_the_answers(tmp_path, monkeypatch):
+    cfg = SimpleNamespace(models_dir=tmp_path / "m")
+    P.build(cfg, [BOOK * 3], 0, starter=False)                       # 0: every distinct pair the library gives
+    test = P.make_test(cfg, 30)
+    held = {t["id"] for t in test}
+    assert len(test) == 30
+    shown = []
+    monkeypatch.setattr(P, "answer", lambda model, tok, item: (shown.append(sorted(set(item) & {"q", "options"})),
+                                                              item["options"][0])[1])
+    rec = P.self_test(cfg, None, None, step=100, n=30)
+    assert rec["asked"] == 30 and 0 <= rec["score"] <= 1 and rec["step"] == 100
+    assert not (tmp_path / "m" / "datasets" / P.ROWS_FILE).exists()  # a test is not trained on
+    res = P.drill(cfg, None, None, n=200)
+    rows = [json.loads(x) for x in (tmp_path / "m" / "datasets" / P.ROWS_FILE).read_text().splitlines()]
+    assert res["asked"] and not ({r["id"] for r in rows} & held)    # and its pairs are never drilled
+    P.self_test(cfg, None, None, step=200, n=30)
+    assert "Self-test on 30 held-out pairs at step 200" in P.summary(cfg)["line"]
+
+
+def test_studio_tests_itself_every_100_steps(cfg, db, tmp_path, monkeypatch):
+    from gauge.gui import StudioController
+
+    folder = tmp_path / "book3"
+    folder.mkdir()
+    (folder / "chapter_01.txt").write_text("Chapter 1\n\n" + BOOK * 4, encoding="utf-8")
+    ctl = StudioController(cfg, db)
+    ctl.add_material([str(folder)])
+    cfg.native.steps, cfg.native.pair_drill, cfg.native.pairs_starter = 200, 5, False
+    cfg.native.pair_test_every, cfg.native.pair_test_size = 100, 20
+    calls = []
+    real = P.self_test
+    monkeypatch.setattr(P, "self_test", lambda *a, **k: (calls.append(a[3]), real(*a, **k))[1])
+    ctl.train_gaugelm(None, progress=lambda rec: ctl.pause_training() if rec["step"] >= 2 else None, teach=False)
+    cfg.native.steps = 200
+    seen = []
+    ctl.train_gaugelm(None, progress=lambda rec: (seen.append(rec["step"]), rec["step"] >= 200 and ctl.pause_training()), teach=False)
+    assert 100 in calls and 200 in calls
+    assert any("Self-test every" in line for line in ctl.training_view()["learned"])

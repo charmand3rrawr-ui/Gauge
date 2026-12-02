@@ -54,6 +54,17 @@ and `pairs_more_sources.json` list them). The first build copies them into Gauge
 can make depends on how much text the library has: about one to three pairs per sentence. Every session
 drills 1,000 of them (`native.pair_drill`).
 
+**How many from your library.** `native.pairs_target` is 0 by default, meaning every distinct pair your
+library can give: one to three per sentence. Asking for more than that cannot be met with real pairs:
+shuffling the same pair into new question forms only inflates the count. For scale, a billion distinct
+pairs would need about all of Project Gutenberg as a library, and about 100 GB to keep them.
+
+**It tests itself every 100 steps.** 1,000 pairs are set aside as a self-test and are never drilled or
+trained on. While it trains in Studio, every 100 steps (`native.pair_test_every`) GaugeLM answers all
+1,000 (`native.pair_test_size`) from its own likelihoods, without seeing the answers, and the score is
+recorded. The training window shows the scores; chance is about 44% (most questions have two options).
+Timed on a test machine: about 22 seconds for the tiny size and about a minute for small, every 100 steps.
+
 A library sentence is taken to be right as written. Old books have old spelling and grammar, so the
 rules skip cases where a book might be right in its own way (such as "an hotel").
 

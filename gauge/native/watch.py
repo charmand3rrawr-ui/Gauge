@@ -164,6 +164,11 @@ class TrainingView:
                                     "each before it was shown the answer.")
                 self.s["teach_done"], self.s["teach_want"] = int(rec["asked"]), int(rec["of"])
 
+    def pair_test(self, rec: dict[str, Any]) -> None:
+        """A self-test on the held-out pairs, taken during training."""
+        with self._lock:
+            self.s.setdefault("pair_tests", []).append({k: rec.get(k) for k in ("step", "score", "asked", "chance", "seconds")})
+
     def quiz(self, q: dict[str, Any]) -> None:
         with self._lock:
             self.s["quiz_now"] = q
@@ -276,6 +281,11 @@ class TrainingView:
                              f"{s['examples']:,} worked examples, most of them written by its teachers.")
         for text in s.get("library_notes") or []:
             lines.append(text)
+        tests = s.get("pair_tests") or []
+        if tests:
+            pts = ", ".join(f"step {t['step']:,}: {t['score']:.0%}" for t in tests[-6:] if t.get("score") is not None)
+            lines.append(f"Self-test every {self_every(tests)} steps on {tests[-1]['asked']:,} held-out right-and-wrong pairs, "
+                         f"answered before seeing the answers (chance about {tests[-1]['chance']:.0%}): {pts}.")
         if s.get("word_res"):
             lines.append(s["word_res"]["message"])
         if s.get("drill") and s["drill"].get("message"):
@@ -311,6 +321,12 @@ class TrainingView:
                 line += " Words: " + ", ".join(dict.fromkeys(s["words"])) + "."
             lines.append(line)
         return lines
+
+
+def self_every(tests: list[dict[str, Any]]) -> str:
+    steps = [t["step"] for t in tests]
+    gaps = {b - a for a, b in zip(steps, steps[1:]) if b > a}
+    return f"{min(gaps):,}" if gaps else "100"
 
 
 def learned_lines(cfg: Any) -> list[str]:

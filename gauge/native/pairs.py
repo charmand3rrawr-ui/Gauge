@@ -307,7 +307,8 @@ def build(cfg: Any, texts: list[str], n: int = 1_000_000, seed: int = 7,
     """Make up to `n` pairs from the library and keep them (gzipped) for the drills, your library's first, then the
     1,100,000 pairs that ship with Gauge (made the same way from 982 public-domain books). More text gives more."""
     rng = random.Random(seed)
-    sents, _ = sentences(texts, rng, limit=5_000_000)
+    n = n if n and n > 0 else 10**12                    # 0: every distinct pair the library can give
+    sents, _ = sentences(texts, rng, limit=50_000_000)
     datasets = Path(cfg.models_dir) / "datasets"
     datasets.mkdir(parents=True, exist_ok=True)
     kinds: Counter = Counter()
@@ -364,7 +365,7 @@ def build(cfg: Any, texts: list[str], n: int = 1_000_000, seed: int = 7,
     msg = (f"Made {mine:,} right-and-wrong pairs from {len(sents):,} sentences of your library"
            + (f", plus {made - mine:,} pairs that ship with Gauge: {made:,} in all" if made > mine else "") + " ("
            + ", ".join(f"{v:,} {k}" for k, v in kinds.most_common()) + ").")
-    if mine < n:
+    if mine < n < 10**12:
         msg += f" Your library gave {mine:,} of the {n:,} asked for; every book you add gives more."
     return {"pairs": made, "mine": mine, "kinds": dict(kinds), "sentences": len(sents), "message": msg}
 
@@ -433,8 +434,10 @@ def drill(cfg: Any, model: Any, tok: Any, n: int = 1000, should_stop: Optional[C
     review = list(state["review"])[: n // 3]
     fresh: list[int] = []
     nxt = int(state["next"])
+    held_out = set(state.get("test_ids") or [])          # the self-test's pairs are never drilled or trained on
     while len(review) + len(fresh) < n and len(fresh) < state["pool"]:
-        fresh.append(nxt % state["pool"])
+        if nxt % state["pool"] not in held_out:
+            fresh.append(nxt % state["pool"])
         nxt += 1
     items = _pool(datasets, set(review + fresh))
     order = [i for i in review + fresh if i in items]
@@ -510,6 +513,77 @@ def rows_for_training(datasets: Path) -> list[tuple[str, str]]:
     return out
 
 
+TEST_FILE = "pairs_test.json"
+
+
+def make_test(cfg: Any, n: int = 1000, seed: int = 123) -> list[dict[str, Any]]:
+    """Set aside `n` pairs, spread over every kind of mistake and question, as GaugeLM's self-test. They are never
+    drilled and never trained on, so the score measures what it has learned rather than what it has memorised."""
+    datasets = Path(cfg.models_dir) / "datasets"
+    state = _load(datasets)
+    if not state["pool"]:
+        return []
+    rng = random.Random(seed)
+    ids = sorted(rng.sample(range(state["pool"]), min(n, state["pool"])))
+    items = _pool(datasets, set(ids))
+    test = [items[i] for i in ids if i in items]
+    (datasets / TEST_FILE).write_text(json.dumps(test, ensure_ascii=False), encoding="utf-8")
+    state["test_ids"] = [t["id"] for t in test]
+    state["review"] = [i for i in state["review"] if i not in set(state["test_ids"])]
+    _save(datasets, state)
+    return test
+
+
+def self_test(cfg: Any, model: Any, tok: Any, step: int = 0, n: int = 1000) -> dict[str, Any]:
+    """GaugeLM answers the held-out questions from its own likelihoods, never shown the answers, and is scored.
+    Nothing it answers here is kept for training: the test only measures."""
+    from .memfit import free, is_out_of_memory
+
+    datasets = Path(cfg.models_dir) / "datasets"
+    try:
+        test = json.loads((datasets / TEST_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        test = make_test(cfg, n)
+    test = test[:n]
+    right, by = 0, {}
+    t0 = time.monotonic()
+    asked = 0
+    for item in test:
+        try:
+            ok = answer(model, tok, item) == item["answer"]
+        except Exception as e:
+            if not is_out_of_memory(e):
+                raise
+            free(getattr(model, "xp", np))
+            break
+        asked += 1
+        right += ok
+        by.setdefault(item["kind"], [0, 0])
+        by[item["kind"]][0] += ok
+        by[item["kind"]][1] += 1
+    chance = float(np.mean([1 / len(t["options"]) for t in test])) if test else 0.0
+    rec = {"step": int(step), "asked": asked, "right": right, "score": round(right / asked, 4) if asked else None,
+           "chance": round(chance, 3), "seconds": round(time.monotonic() - t0, 1), "by": by,
+           "at": time.strftime("%Y-%m-%dT%H:%M:%S")}
+    state = _load(datasets)
+    state["tests"] = (state.get("tests", []) + [rec])[-2000:]
+    _save(datasets, state)
+    return rec
+
+
+def test_line(datasets: Path) -> str:
+    tests = _load(Path(datasets)).get("tests") or []
+    if not tests:
+        return ""
+    now, first = tests[-1], tests[0]
+    line = (f"Self-test on {now['asked']:,} held-out pairs at step {now['step']:,}: {now['score']:.1%} right "
+            f"(chance about {now['chance']:.0%})")
+    if len(tests) > 1:
+        best = max(tests, key=lambda t: t["score"] or 0)
+        line += f"; {first['score']:.1%} at step {first['step']:,}; best {best['score']:.1%} at step {best['step']:,}"
+    return line + "."
+
+
 def summary(cfg: Any) -> dict[str, Any]:
     datasets = Path(cfg.models_dir) / "datasets"
     st = _load(datasets)
@@ -525,4 +599,6 @@ def summary(cfg: Any) -> dict[str, Any]:
         if weak:
             line += f". Weakest: {weak[0][1]} ({weak[0][0]:.0%})"
         line += f". {len(st['review']):,} it got wrong are waiting to be asked again"
-    return {"pool": st["pool"], "history": hist, "review": len(st["review"]), "line": line + "."}
+    t = test_line(datasets)
+    return {"pool": st["pool"], "history": hist, "review": len(st["review"]), "tests": st.get("tests", []),
+            "line": line + "." + (" " + t if t else "")}

@@ -1036,6 +1036,18 @@ class StudioController:
                 del model
             except Exception as e:
                 log.warning("could not write the 'before' sample: %s", e)
+        every = int(self.cfg.native.pair_test_every or 0)
+        watcher = view.watcher
+        if every > 0 and self.cfg.native.pair_drill > 0:
+            from .native import pairs as _pairs
+
+            if _pairs.summary(self.cfg)["pool"]:
+                tcfg.eval_every = min(tcfg.eval_every, every) if every % tcfg.eval_every else tcfg.eval_every
+
+                def watcher(model: Any, tok: Any, rec: dict[str, Any]) -> None:   # noqa: F811 - the view's, plus the self-test
+                    view.watcher(model, tok, rec)
+                    if rec["step"] % every == 0:
+                        view.pair_test(_pairs.self_test(self.cfg, model, tok, rec["step"], self.cfg.native.pair_test_size))
         view.phase("Training", "Starting: the first numbers come after its first check.")
         started = time.monotonic()
         deadline = None if minutes is None else started + max(0.005, float(minutes)) * 60
@@ -1057,7 +1069,7 @@ class StudioController:
                     break
                 res = trainer.train(docs, mcfg, tcfg, resume=trainer.exists(), progress=note, time_budget_s=left,
                                     should_stop=lambda: self._pause.is_set() or self._reshape.is_set(),
-                                    watch=view.watcher, tick=view.tick, notice=view.notice)
+                                    watch=watcher, tick=view.tick, notice=view.notice)
                 memory_notes.extend(n for n in res.get("memory_notes", []) if n not in memory_notes)
                 self._training.update(step=int(res["step"]), loss=res.get("loss"))
                 if self._reshape.is_set() and not self._pause.is_set():
