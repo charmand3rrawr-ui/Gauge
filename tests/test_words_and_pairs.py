@@ -185,7 +185,7 @@ def test_every_question_has_its_answer_among_the_options():
 def test_a_pool_is_built_balanced_with_the_starter_pairs_after_yours(tmp_path):
     cfg = SimpleNamespace(models_dir=tmp_path / "m")
     res = P.build(cfg, [BOOK], 200)
-    assert res["mine"] > 0 and res["pairs"] == res["mine"] + 100_000 and "plus 100,000 starter pairs" in res["message"]
+    assert res["mine"] > 0 and res["pairs"] == res["mine"] + 1_100_000 and "plus 1,100,000 pairs that ship with Gauge" in res["message"]
     first = json.loads(gzip.open(tmp_path / "m" / "datasets" / P.POOL_FILE, "rt").readline())
     assert "from" not in first                          # your library's pairs are asked first
     res = P.build(cfg, [BOOK], 200, starter=False)

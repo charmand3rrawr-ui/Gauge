@@ -47,8 +47,9 @@ reply; the correct answer is not shown to it for this. Then it is marked, and wh
 question, what it answered, "That is correct." or "That is wrong.", and the correct answer with the
 reason. Questions it got wrong come back first in the next sessions, and are trained on twice.
 
-**How many.** Gauge ships with **100,000 starter pairs**, made the same way from 32 public-domain
-novels (`gauge/native/data/pairs_starter_sources.json` lists them). On your computer it makes up to
+**How many.** Gauge ships with **1,100,000 pairs**: 100,000 starter pairs from 32 public-domain
+novels and 1,000,000 more from 950 other public-domain books from Project Gutenberg (`gauge/native/data/pairs_starter_sources.json`
+and `pairs_more_sources.json` list them). The first build copies them into GaugeLM's pool after your own pairs. On your computer it makes up to
 **1,000,000 more** from your own library the first time it trains (`native.pairs_target`); how many it
 can make depends on how much text the library has: about one to three pairs per sentence. Every session
 drills 1,000 of them (`native.pair_drill`).

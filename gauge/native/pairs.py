@@ -305,7 +305,7 @@ STARTER = Path(__file__).parent / "data" / "pairs_starter.jsonl.gz"
 def build(cfg: Any, texts: list[str], n: int = 1_000_000, seed: int = 7,
           progress: Optional[Callable[[int], None]] = None, starter: bool = True) -> dict[str, Any]:
     """Make up to `n` pairs from the library and keep them (gzipped) for the drills, your library's first, then the
-    100,000 starter pairs that ship with Gauge (made the same way from 32 public-domain novels). More text gives more."""
+    1,100,000 pairs that ship with Gauge (made the same way from 982 public-domain books). More text gives more."""
     rng = random.Random(seed)
     sents, _ = sentences(texts, rng, limit=5_000_000)
     datasets = Path(cfg.models_dir) / "datasets"
@@ -345,8 +345,11 @@ def build(cfg: Any, texts: list[str], n: int = 1_000_000, seed: int = 7,
             if made == before:
                 break
         mine = made
-        if starter and STARTER.exists():
-            with gzip.open(STARTER, "rt", encoding="utf-8") as src:
+        shipped = [STARTER] + sorted(STARTER.parent.glob("pairs_more_*.jsonl.gz"))   # 100,000 + 1,000,000 more
+        for part in shipped if starter else []:
+            if not part.exists():
+                continue
+            with gzip.open(part, "rt", encoding="utf-8") as src:
                 for line in src:
                     r = json.loads(line)
                     r["id"] = made
@@ -359,7 +362,7 @@ def build(cfg: Any, texts: list[str], n: int = 1_000_000, seed: int = 7,
     state.update(pool=made, mine=mine, kinds=dict(kinds), built=time.strftime("%Y-%m-%d"), next=0)
     _save(datasets, state)
     msg = (f"Made {mine:,} right-and-wrong pairs from {len(sents):,} sentences of your library"
-           + (f", plus {made - mine:,} starter pairs: {made:,} in all" if made > mine else "") + " ("
+           + (f", plus {made - mine:,} pairs that ship with Gauge: {made:,} in all" if made > mine else "") + " ("
            + ", ".join(f"{v:,} {k}" for k, v in kinds.most_common()) + ").")
     if mine < n:
         msg += f" Your library gave {mine:,} of the {n:,} asked for; every book you add gives more."
