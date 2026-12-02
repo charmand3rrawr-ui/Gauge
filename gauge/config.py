@@ -99,6 +99,10 @@ class NativeConfig(BaseModel):
     # them, so none is used unless listed here with "terms_ok": true: {"name", "base_url", "model", "api_key_env"}.
     outside_teachers: list[dict] = Field(default_factory=list)
     tutor: bool = True  # have a teacher mark and correct GaugeLM's own attempts, and drill what it is worst at
+    word_exercises: int = 300  # word exercises made from the library each training session (0 = none)
+    pair_drill: int = 1000  # right-and-wrong questions GaugeLM answers, then is marked on, each session (0 = none)
+    pairs_target: int = 1_000_000  # right-and-wrong pairs to make from your library (the 100,000 starter pairs come on top)
+    pairs_starter: bool = True  # use the 100,000 starter pairs made from public-domain books that ship with Gauge
     library_only: bool = False  # train only on your library: no teacher, no model-written examples or chapters
     # The starter rows written for Gauge by Claude (see native/seed_lessons.py). Off until you switch it on:
     # whether training on an AI provider's output suits your use is your decision.

@@ -39,6 +39,9 @@ gauge = "gauge.cli:main"
 [tool.setuptools.packages.find]
 include = ["gauge*"]
 
+[tool.setuptools.package-data]
+"gauge.native" = ["data/*.gz", "data/*.json"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 

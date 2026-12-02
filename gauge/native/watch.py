@@ -139,6 +139,35 @@ class TrainingView:
                 self.s["detail"] = ("Switched: from here on it learns from your library alone." if library_only else
                                     "Switched: from here on it learns from its teachers' lessons as well as your library.")
 
+    def notice_line(self, text: str) -> None:
+        with self._lock:
+            self.s.setdefault("library_notes", []).append(str(text))
+
+    def words(self, res: dict[str, Any]) -> None:
+        """A round of word exercises: how many, and the newest, shown as a lesson."""
+        with self._lock:
+            self.s["word_res"] = {k: res.get(k) for k in ("rows", "words", "message")}
+            if res.get("latest"):
+                self.s["lessons"] = (self.s["lessons"] + [dict(res["latest"])])[-30:]
+
+    def drill(self, rec: dict[str, Any], done: bool = False) -> None:
+        """The right-and-wrong drill as it goes: asked, right, and the newest marked answer."""
+        with self._lock:
+            self.s["drill"] = {k: rec.get(k) for k in ("asked", "right", "of", "message")}
+            if rec.get("latest"):
+                r = rec["latest"]
+                self.s["lessons"] = (self.s["lessons"] + [{"kind": r["task"], "prompt": r["prompt"], "text": r["feedback"],
+                                                            "teacher": "the right-and-wrong drill", "right": r["right"]}])[-30:]
+            if not done and rec.get("of"):
+                self.s["phase"] = "Right or wrong"
+                self.s["detail"] = (f"Question {rec['asked']:,} of {rec['of']:,}: {rec['right']:,} answered right so far, "
+                                    "each before it was shown the answer.")
+                self.s["teach_done"], self.s["teach_want"] = int(rec["asked"]), int(rec["of"])
+
+    def quiz(self, q: dict[str, Any]) -> None:
+        with self._lock:
+            self.s["quiz_now"] = q
+
     def notice(self, text: str) -> None:
         """Something the trainer had to change, in a sentence (fitting into memory): shown until the next one."""
         with self._lock:
@@ -198,7 +227,7 @@ class TrainingView:
         now = (s["ended"] or time.time()) if s["started"] else time.time()
         elapsed = now - s["started"] if s["started"] else 0.0
         frac, left = None, None
-        if s["phase"] == "Being taught" and s["teach_want"]:
+        if s["phase"] in ("Being taught", "Right or wrong") and s["teach_want"]:
             frac = s["teach_done"] / max(1, s["teach_want"])
         elif s["minutes"] is not None and s["started"]:
             frac = min(1.0, elapsed / max(1.0, s["minutes"] * 60))
@@ -240,10 +269,17 @@ class TrainingView:
         if s.get("library_only") is not None:
             if s["library_only"]:
                 lines.append(f"What it trains on: your library alone ({s['chapters']:,} chapters of the books and writing "
-                             "you added). No other model teaches it, and nothing a model wrote is included.")
+                             "you added). No other model teaches it, and nothing a model wrote is included"
+                             + (f"; {s['examples']:,} word and grammar exercises Gauge made from it by rule." if s["examples"] else "."))
             else:
                 lines.append(f"What it trains on: {s['chapters']:,} chapters (your library and your stories) and "
                              f"{s['examples']:,} worked examples, most of them written by its teachers.")
+        for text in s.get("library_notes") or []:
+            lines.append(text)
+        if s.get("word_res"):
+            lines.append(s["word_res"]["message"])
+        if s.get("drill") and s["drill"].get("message"):
+            lines.append(s["drill"]["message"])
         for text in dict.fromkeys(s.get("notices") or []):
             lines.append("Memory: " + text)
         for sw in s.get("switches") or []:
@@ -307,6 +343,11 @@ def learned_lines(cfg: Any) -> list[str]:
             out.append(f"Worked examples kept on file but left out while it learns from the library alone: {listed}.")
         else:
             out.append(f"Worked examples it trains on: {listed}.")
+    from . import pairs as _pairs
+    from . import words as _words
+
+    out.append(_words.summary(cfg)["line"])
+    out.append(_pairs.summary(cfg)["line"])
     st = NativeTrainer(cfg.native_dir).status()
     if st.get("trained"):
         try:

@@ -3303,6 +3303,65 @@ def native_teach(c: Ctx, rows: Optional[int], no_tutor: bool) -> None:
     console.print("Next: gauge native train --resume")
 
 
+@native.command("words")
+@click.option("--practise", "practise", type=int, default=None, help="Make this many word exercises from the library now.")
+@click.option("--quiz", is_flag=True, help="Score the word quiz with GaugeLM as it is now.")
+@click.option("--lookup", default=None, help="A word: its meanings (dictionary and your glossary) and where your library uses it.")
+@click.option("--add", "add", nargs=2, default=None, help='Add your own word to the glossary: --add WORD "what it means".')
+@click.option("--get-dictionary", "get_dict", is_flag=True, help="Download the Open English WordNet (about 11 MB, CC BY 4.0).")
+@click.pass_obj
+def native_words(c: Ctx, practise, quiz, lookup, add, get_dict) -> None:
+    """Word school: GaugeLM learns words from the passages they are used in, and learns to define them."""
+    from .learn.corpus import permitted_texts
+    from .native import NativeTrainer, words
+
+    if get_dict:
+        console.print(words.fetch_dictionary(c.cfg.models_dir)["message"], highlight=False)
+    if add:
+        words.Dictionary(c.cfg.models_dir).add(add[0], add[1])
+        console.print(f"Added '{add[0]}' to your glossary.")
+    texts = None
+    if practise or quiz:
+        texts = [t for _, t in permitted_texts(c.db)]
+    if practise:
+        console.print(words.practise(c.cfg, texts, practise)["message"], highlight=False)
+    if lookup:
+        for sense in words.Dictionary(c.cfg.models_dir).senses(lookup) or [{"pos": "", "definition": "not in the dictionary or your glossary", "source": ""}]:
+            console.print(f"  {lookup} ({sense['pos']}): {sense['definition']}  [{sense['source']}]", highlight=False)
+    if quiz:
+        tr = NativeTrainer(c.cfg.native_dir)
+        if not tr.exists():
+            console.print("GaugeLM has not been trained yet.")
+        else:
+            model, tok = tr.load(device=c.cfg.native.device)
+            words.run_quiz(c.cfg, model, tok, texts, step=int(tr.status().get("step", 0) or 0))
+    console.print(words.summary(c.cfg)["line"], highlight=False)
+
+
+@native.command("pairs")
+@click.option("--build", "build_n", type=int, default=None, help="Make up to this many right-and-wrong pairs from the library.")
+@click.option("--drill", "drill_n", type=int, default=None, help="Have GaugeLM answer this many questions now, then mark them.")
+@click.option("--no-starter", is_flag=True, help="Leave out the 100,000 starter pairs that ship with Gauge.")
+@click.pass_obj
+def native_pairs(c: Ctx, build_n, drill_n, no_starter) -> None:
+    """Right and wrong: grammar and word-choice pairs; GaugeLM answers each question before it sees the answer."""
+    from .learn.corpus import permitted_texts
+    from .native import NativeTrainer, pairs
+
+    if build_n:
+        texts = [t for _, t in permitted_texts(c.db)]
+        console.print(pairs.build(c.cfg, texts, build_n, starter=not no_starter,
+                                  progress=lambda n: console.print(f"  {n:,} pairs...")) ["message"], highlight=False)
+    if drill_n:
+        tr = NativeTrainer(c.cfg.native_dir)
+        if not tr.exists():
+            console.print("GaugeLM has not been trained yet, so it cannot answer.")
+        else:
+            model, tok = tr.load(device=c.cfg.native.device)
+            console.print(pairs.drill(c.cfg, model, tok, drill_n, step=int(tr.status().get("step", 0) or 0))["message"], highlight=False)
+    console.print(pairs.summary(c.cfg)["line"], highlight=False)
+
+
 @native.command("report")
 @click.pass_obj
 def native_report(c: Ctx) -> None:

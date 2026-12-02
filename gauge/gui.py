@@ -789,8 +789,10 @@ class StudioController:
         from .native import dedup, instruction_rows
 
         if self.cfg.native.library_only:
+            from .native.train import library_rows
+
             prose = permitted_texts(self.db)                 # the library's books only: no chapters a model wrote
-            return prose, dedup(list(prose))
+            return prose, dedup(list(prose) + library_rows(self.cfg.models_dir / "datasets"))
         prose = permitted_texts(self.db, self.cfg.projects_dir)
         return prose, dedup(prose + instruction_rows(self.cfg.models_dir / "datasets"))
 
@@ -826,6 +828,58 @@ class StudioController:
             view.s["opening"] = opening
             view.s["samples"] = (view.s["samples"] + [{"step": step, "text": text, "at": time.time()}])[-20:]
         return {"message": f"GaugeLM at step {step:,} wrote a sample.", "text": text}
+
+    def _library_lessons(self, prose: list[tuple[str, str]]) -> None:
+        """Before training: word exercises from the library, then right-and-wrong questions GaugeLM answers before it
+        sees the answers. Neither uses another model, so both run when it learns from the library alone."""
+        from .native import NativeTrainer, pairs, words
+
+        n, view, texts = self.cfg.native, self._view, [t for _, t in prose]
+        if n.word_exercises > 0 and not self._pause.is_set():
+            view.phase("Word exercises", "Making exercises from your library: missing words, meanings, definitions.")
+            try:
+                view.words(words.practise(self.cfg, texts, n.word_exercises))
+            except Exception as e:
+                log.warning("could not make word exercises: %s", e)
+        if n.pair_drill <= 0 or self._pause.is_set():
+            return
+        try:
+            if not pairs.summary(self.cfg)["pool"]:
+                view.phase("Making right-and-wrong pairs", "Once only: one mistake put into each of many sentences from "
+                                                          "your library. A large library takes a few minutes.")
+                built = pairs.build(self.cfg, texts, n.pairs_target, starter=n.pairs_starter)
+                view.notice_line(built["message"])
+            tr = NativeTrainer(self.cfg.native_dir)
+            if not tr.exists():
+                return                           # nothing to answer with yet: the drill starts after its first session
+            view.phase("Right or wrong", "GaugeLM answers each question before it is shown the answer; then it is marked.")
+            model, tok = tr.load(device=n.device)
+            res = pairs.drill(self.cfg, model, tok, n.pair_drill, should_stop=lambda: self._pause.is_set() or self._reshape.is_set(),
+                              progress=view.drill, step=int(tr.status().get("step", 0) or 0), seconds=600)
+            view.drill(res, done=True)
+            del model
+            self._release_gaugelm()
+        except Exception as e:
+            log.warning("the right-and-wrong drill failed: %s", e)
+
+    def _word_quiz(self) -> None:
+        """After training: the word quiz, scored by the model as it now is."""
+        from .learn.corpus import permitted_texts
+        from .native import NativeTrainer, words
+
+        tr = NativeTrainer(self.cfg.native_dir)
+        if not tr.exists() or self.cfg.native.word_exercises <= 0:
+            return
+        try:
+            self._view.phase("Word quiz", "Checking how well it now picks missing words and meanings.")
+            model, tok = tr.load(device=self.cfg.native.device)
+            q = words.run_quiz(self.cfg, model, tok, [t for _, t in permitted_texts(self.db)],
+                               step=int(tr.status().get("step", 0) or 0))
+            self._view.quiz(q)
+            del model
+            self._release_gaugelm()
+        except Exception as e:
+            log.warning("the word quiz failed: %s", e)
 
     def _release_gaugelm(self) -> None:
         """Let go of the copy of GaugeLM the writer holds, and give its graphics memory back, so training (which
@@ -954,6 +1008,7 @@ class StudioController:
             seed_lessons.sync(datasets, self.cfg.native.seed_data)
         except Exception as e:
             log.warning("could not set out the starter lessons: %s", e)
+        self._library_lessons(prose)             # word exercises and the right-and-wrong drill, made from the library
         self._reshape.clear()                    # a switch during the lessons is already honoured: they stopped
         prose, docs = self._training_docs()
         view = self._view
@@ -1023,6 +1078,8 @@ class StudioController:
         except ValueError as e:  # the corpus is too small to cut into training windows
             return {"trained": False, "step": 0, "lessons": lessons, "paused": False,
                     "message": f"Not enough text to train on yet ({e}). Add more material, a few books is a good start, and try again."}
+        if res:
+            self._word_quiz()
         if not res:
             return {"trained": False, "step": int(trainer.status().get("step", 0) or 0), "lessons": lessons, "paused": True,
                     "message": "Paused before training began. Press Start training to carry on."}
@@ -2206,6 +2263,14 @@ def run_studio(cfg: GaugeConfig, db: Database) -> None:  # pragma: no cover - ne
         def lesson_text(item: dict[str, Any]) -> str:
             kind = {"lesson": "A practice scene", "word": f"The word \u201c{item.get('word', '')}\u201d",
                     "correct": "A corrected passage"}.get(item.get("kind", ""), f"A worked answer ({item.get('kind', 'task')})")
+            k = str(item.get("kind", ""))
+            if k.startswith("word:"):
+                kind = {"gap": "A word exercise: fill the gap", "use": "A word exercise: use it", "meaning": "A word exercise: "
+                        "what it means here", "choose": "A word exercise: which meaning", "define": "A word exercise: define it",
+                        "which": "A word exercise: which word"}.get(k[5:], "A word exercise")
+            if k.startswith("pair:"):
+                return (f"Right or wrong ({'it answered right' if item.get('right') else 'it answered wrong'}), answered before it "
+                        f"saw the answer.\n\nThe question:\n{item.get('prompt', '')}\n\n{item.get('text', '')}")
             if item.get("student") and item.get("kind") not in ("lesson", "word", "correct"):
                 kind = f"A correction of its own attempt ({item.get('kind', 'task')})"
             out = f"{kind}, from {item.get('teacher', 'a teacher')}"

@@ -65,7 +65,9 @@ def gather_texts(db: Database, projects_dir: Optional[Path] = None, datasets_dir
                  since: Optional[str] = None, library_only: bool = False) -> list[tuple[str, str]]:
     """(kind, text) documents. kind is 'prose' or 'chat:<prompt>' for instruction rows. With `library_only`, only
     the library's books: nothing another model wrote (no worked examples, no chapters written for the stories)."""
+    extra: list[tuple[str, str]] = []
     if library_only:
+        extra = library_rows(datasets_dir)
         projects_dir, datasets_dir = None, None
     docs: list[tuple[str, str]] = []
     for novel in db.novels():
@@ -85,7 +87,18 @@ def gather_texts(db: Database, projects_dir: Optional[Path] = None, datasets_dir
 
                     docs.append(("prose", re.sub(r"^#[^\n]*\n+", "", t)))
     docs.extend(instruction_rows(datasets_dir))
+    docs.extend(extra)
     return dedup(docs)
+
+
+def library_rows(datasets_dir: Optional[Path]) -> list[tuple[str, str]]:
+    """Exercises Gauge makes from the library by rule, with no model: word exercises and the marked right-and-wrong
+    questions. They are used even when GaugeLM learns from the library alone."""
+    if not datasets_dir:
+        return []
+    from . import pairs, words
+
+    return words.rows_for_training(datasets_dir) + pairs.rows_for_training(datasets_dir)
 
 
 def instruction_rows(datasets_dir: Optional[Path]) -> list[tuple[str, str]]:
@@ -96,6 +109,7 @@ def instruction_rows(datasets_dir: Optional[Path]) -> list[tuple[str, str]]:
     rows: list[tuple[str, str]] = []
     if not datasets_dir or not datasets_dir.exists():
         return rows
+    rows.extend(library_rows(datasets_dir))
     for name in ("sft.jsonl", "self_preference.jsonl", "author_edits.jsonl", "distill.jsonl", "characters.jsonl",
                  "tutor.jsonl", "lessons.jsonl", "words.jsonl", "checks.jsonl", "seed.jsonl"):
         f = datasets_dir / name

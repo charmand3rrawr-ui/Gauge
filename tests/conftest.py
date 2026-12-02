@@ -21,6 +21,8 @@ def cfg(tmp_path):
     c.llm.provider = "fake"
     c.learn.min_chapters_for_training = 5
     c.research.sources = []  # no network in tests; research tests inject fake sources
+    c.native.word_exercises = 0  # the word school and the right-and-wrong drill have their own tests
+    c.native.pair_drill = 0
     c.ensure_dirs()
     return c
 

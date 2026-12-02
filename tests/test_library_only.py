@@ -52,16 +52,22 @@ def test_library_alone_means_no_teacher_is_asked_and_nothing_a_model_wrote_is_tr
     ctl.add_material([str(_novel_folder(tmp_path))])
     _story(cfg)
     ctl.library_only(True)
+    cfg.native.word_exercises = 50
     monkeypatch.setattr(school, "session", lambda *a, **k: (_ for _ in ()).throw(AssertionError("a teacher was asked")))
     seen = []
     real = NativeTrainer.train
     monkeypatch.setattr(NativeTrainer, "train", lambda self, docs, *a, **k: (seen.append(list(docs)), real(self, docs, *a, **k))[1])
     cfg.native.steps = 2
     res = ctl.train_gaugelm(None, progress=lambda rec: ctl.pause_training())
-    assert res["trained"] and res["lessons"] == 0 and "0 worked examples" in res["message"]
-    assert seen and all(k == "prose" for k, _ in seen[0]) and "MODEL-WRITTEN CHAPTER" not in _texts(seen[0])
+    assert res["trained"] and res["lessons"] == 0
+    # Only the library's books, and exercises Gauge made from them by rule (no model): nothing a model wrote.
+    from gauge.native.train import library_rows
+
+    made = set(library_rows(cfg.models_dir / "datasets"))
+    assert seen and all(k == "prose" or (k, t) in made for k, t in seen[0])
+    assert "MODEL-WRITTEN CHAPTER" not in _texts(seen[0]) and "TEACHER LESSON" not in _texts(seen[0])
     v = ctl.training_view()
-    assert v["library_only"] is True and v["examples"] == 0
+    assert v["library_only"] is True and 0 < v["examples"] <= len(made)
     assert v["learned"][0].startswith("What it trains on: your library alone")
     assert any(line.startswith("Worked examples kept on file but left out") for line in v["learned"])
     assert not any(line.startswith("Worked examples it trains on") for line in v["learned"])
