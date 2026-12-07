@@ -388,6 +388,9 @@ class NativeTrainer:
             # The capacity limit: rest after each step so this device averages its share (a graphics card
             # runs flat out while it works; the processor is already pinned to its cores).
             governor.pace(time.monotonic() - step_t0, 1.0 if on_gpu else None)
+        from .copyguard import build_for
+
+        build_for(self.dir, prose)               # the index that keeps it from replaying its training text when it writes
         return {"step": step, "loss": round(float(np.mean(losses[-50:])), 4) if losses else None,
                 "val_loss": round(last_val, 4) if last_val is not None else None, "tokens_seen": tokens_seen,
                 "seconds": round(time.monotonic() - t0, 1), "n_params": model.n_params(), "corpus_tokens": int(len(data)),

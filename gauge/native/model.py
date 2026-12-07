@@ -397,7 +397,8 @@ class GaugeLM:
     # ---- generation ------------------------------------------------------------------
     def generate(self, idx: list[int], max_new_tokens: int, temperature: float = 0.9, top_k: int = 40, top_p: float = 0.95,
                  repetition_penalty: float = 1.15, stop_tokens: Optional[set[int]] = None, rng: Optional[np.random.Generator] = None,
-                 banned: Optional[set[int]] = None, min_tokens: int = 0, no_repeat_ngram: int = 3, min_p: float = 0.05) -> list[int]:
+                 banned: Optional[set[int]] = None, min_tokens: int = 0, no_repeat_ngram: int = 3, min_p: float = 0.05,
+                 guard: Any = None) -> list[int]:
         rng = rng or np.random.default_rng()
         T = self.cfg.block_size
         out = list(idx)
@@ -422,6 +423,9 @@ class GaugeLM:
             if banned:
                 for t in banned:
                     lg[t] = -1e9
+            if guard is not None:                # copyguard.py: never carry on a run copied from the training text
+                top = np.argpartition(-lg, min(64, len(lg) - 1))[:64]
+                lg[top[guard.blocked(out, top)]] = -1e9
             if temperature <= 0.01:
                 nxt = int(lg.argmax())
             else:

@@ -306,6 +306,12 @@ class TrainingView:
             else:
                 line += "."
             lines.append(line + " Fewer is better: it means it has a firmer idea of what comes next.")
+        last = next((h for h in reversed(s["history"]) if h.get("loss") is not None and h.get("val") is not None), None)
+        if last and float(last["val"]) - float(last["loss"]) > 0.8:
+            lines.append(f"It is learning its training text by heart: it is much surer of text it has trained on (loss "
+                         f"{float(last['loss']):.2f}) than of text it has not ({float(last['val']):.2f}). That is when a model "
+                         "starts copying. More books, or fewer hours on the same ones, help; the copy guard stops it carrying "
+                         "on a copied run when it writes.")
         if s["tokens_seen"]:
             lines.append(f"It has read about {int(s['tokens_seen'] * 0.75):,} words in all its training.")
         t = s["taught"]

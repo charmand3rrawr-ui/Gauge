@@ -881,6 +881,22 @@ class StudioController:
         except Exception as e:
             log.warning("the word quiz failed: %s", e)
 
+    def originality(self, path: Any) -> str:
+        """How much of a chapter GaugeLM wrote is its own, and how much repeats its training text word for word."""
+        from .native import NativeTrainer
+        from .native.copyguard import CopyGuard, describe
+
+        try:
+            guard = CopyGuard.load(self.cfg.native_dir)
+            if guard is None:
+                return ""
+            text = Path(path).read_text(encoding="utf-8").split("---\n\n", 1)[-1]
+            _, tok = NativeTrainer(self.cfg.native_dir).load(device="cpu")
+            return "This chapter is " + describe(guard.copied_share(tok.encode(text))) + "."
+        except Exception as e:
+            log.warning("could not measure how original the chapter is: %s", e)
+            return ""
+
     def _release_gaugelm(self) -> None:
         """Let go of the copy of GaugeLM the writer holds, and give its graphics memory back, so training (which
         needs several times more) has the room. The writer loads it again when it next writes."""
@@ -1211,6 +1227,7 @@ class StudioController:
                 "words_asked": res.words_asked}
         info["record"] = self.record_line(name, res.number)
         info["check"] = ""
+        info["original"] = self.originality(res.path) if self.cfg.llm.provider == "native" else ""
         if self.cfg.llm.provider == "native" and self.cfg.helpers.check_after_chapter:
             try:  # GaugeLM cannot judge its own writing: another model reads it. A bonus; never lose the chapter over it.
                 checked = self.check_chapter(name, res.number)
@@ -1840,7 +1857,7 @@ def run_studio(cfg: GaugeConfig, db: Database) -> None:  # pragma: no cover - ne
             show_chapter(info["number"])
             show_direction()                    # the instruction was for that chapter; it is used up now
             status_var.set(f"Chapter {info['number']} done in {info['seconds']}s: {info['words']:,} words (asked for "
-                           f"{info['words_asked']:,}), score {info['score']}. {info.get('record', '')} {info.get('check', '')} "
+                           f"{info['words_asked']:,}), score {info['score']}. {info.get('record', '')} {info.get('original', '')} {info.get('check', '')} "
                            f"{info.get('gaugelm', '')}".strip())
 
         run_bg(lambda: ctl.write_next(state["project"], asked), done,

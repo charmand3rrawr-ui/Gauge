@@ -53,6 +53,16 @@ class NativeLLM:
             self._model, self._tok = tr.load(device=self.device)
         return self._model, self._tok
 
+    def guard(self) -> Any:
+        """The copy guard for the text it was trained on, when it has one and it is switched on (copyguard.py)."""
+        if not getattr(self.cfg, "copy_guard", True):
+            return None
+        if not hasattr(self, "_guard"):
+            from .copyguard import CopyGuard
+
+            self._guard = CopyGuard.load(self.model_dir)
+        return self._guard
+
     def available(self) -> bool:
         try:
             self._ensure()
@@ -85,7 +95,7 @@ class NativeLLM:
         with self._lock:
             out = model.generate(ids, max_new_tokens=max_tokens, temperature=temperature, top_k=40, top_p=0.95,
                                  stop_tokens={tok.eos}, rng=self.rng, banned={tok.special["<prompt>"], tok.special["<response>"], tok.bos, tok.pad},
-                                 min_tokens=min(24, max(1, max_tokens // 4)))
+                                 min_tokens=min(24, max(1, max_tokens // 4)), guard=self.guard())
         return tok.decode(out[len(ids):]).strip()
 
     def generate(self, prompt: str, system: str = "", temperature: Optional[float] = None, max_tokens: Optional[int] = None,

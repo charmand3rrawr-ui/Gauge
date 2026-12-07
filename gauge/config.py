@@ -68,6 +68,7 @@ class LLMConfig(BaseModel):
     cache: bool = False  # cache deterministic/bookkeeping LLM calls to avoid paying twice for the same request
     cache_dir: str = ""  # filled in by GaugeConfig.load
     native_device: str = "cpu"  # filled in by GaugeConfig.load from native.device
+    copy_guard: bool = True  # GaugeLM may not carry on a run of words copied from its training text (copyguard.py)
     use_gpu: bool = True  # filled in by GaugeConfig.load: false keeps the downloaded model on the processor
     claude: Optional[ClaudeConfig] = Field(default=None, exclude=True)  # filled in by GaugeConfig.load: the claude settings
     claude_dir: str = ""  # filled in by GaugeConfig.load: where the record of Claude spending is kept
