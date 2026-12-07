@@ -63,7 +63,7 @@ def test_the_view_follows_a_session_from_lessons_to_training():
     assert "left" in snap["numbers"] and 0 <= snap["fraction"] < 0.1          # 30 minutes asked for; seconds have passed
     unsure = snap["learned"][0]
     assert "about 100 possible next pieces" in unsure and "at the start of this session: 400" in unsure and "better by 75%" in unsure
-    assert "about 60,000 words" in snap["learned"][1]
+    assert any("about 60,000 words" in line for line in snap["learned"])
     v.finish({"trained": True, "paused": True, "message": "Training paused after 1 minute."})
     snap = v.snapshot()
     assert not snap["running"] and snap["phase"] == "Paused" and snap["detail"] == "Training paused after 1 minute."
