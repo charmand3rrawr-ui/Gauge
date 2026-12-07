@@ -245,8 +245,16 @@ class NativeTrainer:
         data = np.concatenate([prose, chat]) if len(chat) else prose
         if len(data) < model.cfg.block_size * 4:
             raise ValueError(f"corpus too small: {len(data)} tokens. Ingest or import more text first.")
-        n_val = max(model.cfg.block_size * 2, len(data) // 20)
-        train_data, val_data = data[:-n_val], data[-n_val:]
+        # The text it is checked on is cut from the prose before anything is drawn for training: every batch source
+        # (all, prose, chat) leaves it out, so "loss on unseen text" means what it says.
+        n_val = max(model.cfg.block_size * 2, len(prose) // 20)
+        if len(prose) > n_val + model.cfg.block_size * 2:
+            prose, val_data = prose[:-n_val], prose[-n_val:]
+        else:
+            val_data = data[-n_val:]
+        train_data = np.concatenate([prose, chat]) if len(chat) else prose
+        if len(prose) <= model.cfg.block_size * 2 and len(chat) == 0:
+            train_data = data[:-n_val]
         block = model.cfg.block_size
         from . import memfit
 
